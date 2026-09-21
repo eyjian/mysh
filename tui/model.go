@@ -639,7 +639,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 			// First line uses the primary prompt
 			firstLine := lines[0]
-			m.addOutput(m.prompt + m.highlightDisplayEntry(firstLine))
+			m.echoCommand(m.highlightDisplayEntry(firstLine))
 			m.multilineParts = append(m.multilineParts, firstLine)
 			m.multiline = true
 
@@ -972,7 +972,7 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	cmd := strings.TrimRight(trimmed, ";")
 	lowerCmd := strings.ToLower(cmd)
 	if lowerCmd == "quit" || lowerCmd == "exit" {
-		m.addOutput(m.prompt + trimmed)
+		m.echoCommand(trimmed)
 		m.ed.Clear()
 		m.rollbackIfInTransaction()
 		m.quitting = true
@@ -986,7 +986,7 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	// Handle "source <file>" (MySQL-style command)
 	if strings.HasPrefix(lowerCmd, "source ") {
 		filePath := strings.TrimSpace(cmd[len("source "):])
-		m.addOutput(m.prompt + trimmed)
+		m.echoCommand(trimmed)
 		m.ed.Clear()
 		if filePath == "" {
 			m.addOutput("Usage: source <file>")
@@ -1011,7 +1011,7 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	// Multi-line: if no semicolon at end and no format suffix, continue input
 	if !strings.HasSuffix(trimmed, ";") && formatOverride == output.FormatTable {
 		// Move current input line to output area, start fresh line
-		m.addOutput(m.prompt + m.highlightDisplayEntry(input))
+		m.echoCommand(m.highlightDisplayEntry(input))
 		m.multilineParts = append(m.multilineParts, input)
 		m.ed.Clear()
 		m.multiline = true
@@ -1031,7 +1031,7 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 // handleBackslashCommand processes built-in backslash commands.
 func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 	// Echo the command to output area before clearing input
-	m.addOutput(m.prompt + cmd)
+	m.echoCommand(cmd)
 
 	// Save the current input buffer before clearing, so \copy sql can access it
 	inputBuffer := m.ed.Text()
@@ -1691,7 +1691,7 @@ func (m Model) executeInput(input string, formatOverride output.Format) (tea.Mod
 
 	// Echo the input line to output area (like mysql CLI), with syntax highlighting
 	displayEntry := strings.TrimSpace(originalInput)
-	m.addOutput(m.prompt + m.highlightDisplayEntry(displayEntry))
+	m.echoCommand(m.highlightDisplayEntry(displayEntry))
 
 	// Substitute session variables in SQL (:varname, :'varname', :"varname")
 	substituted := m.substituteVars(input)
@@ -1994,7 +1994,7 @@ func (m Model) handleEditFinished(msg editFinishedMsg) (tea.Model, tea.Cmd) {
 	if suffix := formatSuffixString(formatOverride); suffix != "" {
 		displayEntry = sql + suffix
 	}
-	m.addOutput(m.prompt + m.highlightDisplayEntry(displayEntry))
+	m.echoCommand(m.highlightDisplayEntry(displayEntry))
 	return m.executeInput(sql, formatOverride)
 }
 
@@ -2368,6 +2368,48 @@ func (m Model) handleTab() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// inputPromptPrefix returns the full prompt prefix shown before the input line:
+// connection health indicator + transaction indicator + base prompt.
+// Echoed command lines must use this same prefix (instead of m.prompt alone),
+// otherwise the echoed line is narrower than the input line and soft-wraps at a
+// different column — making the wrapped tail (e.g. "mit 10;") look like extra text.
+func (m Model) inputPromptPrefix() string {
+	// Connection health indicator
+	var healthIndicator string
+	if m.connected {
+		healthIndicator = "\033[32m●\033[0m " // green dot
+	} else {
+		healthIndicator = "\033[31m●\033[0m " // red dot
+	}
+	// Transaction indicator
+	txIndicator := ""
+	if m.deps.Executor != nil && m.deps.Executor.InTransaction() {
+		txIndicator = "\033[1;33mtx>\033[0m "
+	}
+	return healthIndicator + txIndicator + m.prompt
+}
+
+// echoCommand echoes an entered command line to the output area. It uses the
+// same prompt prefix as the input line and soft-wraps (with the same
+// continuation indentation) at one column less than the terminal width, so
+// that:
+//  1. the echoed lines wrap at the same visual positions the user saw while
+//     typing (otherwise the wrapped tail, e.g. "mit 10;", looks like extra
+//     text), and
+//  2. no printed line ever reaches the full terminal width — bubbletea's
+//     renderer only erases leftover content (EraseLineRight) on lines
+//     strictly narrower than the terminal, so a full-width echoed line would
+//     leave stale characters from the previous input frame (e.g. "imit 10;").
+func (m *Model) echoCommand(styledEntry string) {
+	prefix := m.inputPromptPrefix()
+	line := prefix + styledEntry
+	if m.width > 1 {
+		indent := strings.Repeat(" ", lipgloss.Width(prefix))
+		line = wrapDisplayText(line, m.width-1, indent)
+	}
+	m.addOutput(line)
+}
+
 // View implements tea.Model.
 func (m Model) View() string {
 	if m.quitting {
@@ -2402,19 +2444,7 @@ func (m Model) View() string {
 		}
 	} else {
 		// Normal prompt + highlighted input with cursor
-		// Connection health indicator
-		var healthIndicator string
-		if m.connected {
-			healthIndicator = "\033[32m●\033[0m " // green dot
-		} else {
-			healthIndicator = "\033[31m●\033[0m " // red dot
-		}
-		// Transaction indicator
-		txIndicator := ""
-		if m.deps.Executor != nil && m.deps.Executor.InTransaction() {
-			txIndicator = "\033[1;33mtx>\033[0m "
-		}
-		currentPrompt := healthIndicator + txIndicator + m.prompt
+		currentPrompt := m.inputPromptPrefix()
 		sb.WriteString(m.promptStyle.Render(currentPrompt))
 
 		input := m.ed.Text()
@@ -2600,9 +2630,20 @@ func (m *Model) flushPrintLines() tea.Cmd {
 	if len(m.pendingPrintLines) == 0 {
 		return nil
 	}
-	text := strings.Join(m.pendingPrintLines, "\n")
+	lines := m.pendingPrintLines
 	m.pendingPrintLines = nil
-	return tea.Println(text)
+	// Hard-wrap lines that would reach the full terminal width. bubbletea's
+	// renderer only appends EraseLineRight to printed lines strictly narrower
+	// than the terminal (standard_renderer.go), so wider lines wrap in the
+	// terminal and leave stale characters from the previous frame behind.
+	if m.width > 1 {
+		for i, line := range lines {
+			if lipgloss.Width(line) >= m.width {
+				lines[i] = wrapDisplayText(line, m.width-1, "")
+			}
+		}
+	}
+	return tea.Println(strings.Join(lines, "\n"))
 }
 
 // handleConnect handles the \connect command to switch database connections.

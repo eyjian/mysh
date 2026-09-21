@@ -32,10 +32,10 @@ go.work.sum
 # .vscode/
 
 # Build output
-mysh
-mysh-darwin-*
-mysh-linux-*
-mysh-windows-*
+/mysh
+/mysh-darwin-*
+/mysh-linux-*
+/mysh-windows-*
 
 # Project tooling
 .ai-rd-team/
