@@ -356,7 +356,10 @@ func scanString(runes []rune, pos int) int {
 	pos++ // skip opening quote
 	for pos < len(runes) {
 		if runes[pos] == '\\' {
-			pos += 2 // skip escape
+			pos++ // skip the escape char itself
+			if pos < len(runes) {
+				pos++ // skip the escaped char if present
+			}
 			continue
 		}
 		if runes[pos] == quote {

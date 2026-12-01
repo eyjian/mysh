@@ -247,6 +247,22 @@ func TestTokenizerEscapeInString(t *testing.T) {
 	}
 }
 
+func TestTokenizerTrailingBackslashInString(t *testing.T) {
+	tok := NewTokenizer()
+	// Unterminated string whose last char is a backslash must not panic
+	// (regression: slice bounds out of range in scanString).
+	tokens := tok.Tokenize(`'abc\`)
+	if len(tokens) != 1 {
+		t.Fatalf("expected 1 token, got %d", len(tokens))
+	}
+	if tokens[0].Type != TokenString {
+		t.Errorf("expected String, got %s", tokens[0].Type)
+	}
+	if tokens[0].Value != `'abc\` {
+		t.Errorf("expected 'abc\\, got %q", tokens[0].Value)
+	}
+}
+
 func TestTokenizerComparisonOperators(t *testing.T) {
 	tok := NewTokenizer()
 	tokens := tok.Tokenize("a <> b != c <= d >= e")
