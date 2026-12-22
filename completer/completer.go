@@ -457,6 +457,7 @@ func backtickCommands() []Suggestion {
 		{Text: "\\gx", Type: SuggestKeyword, Detail: "execute vertical"},
 		{Text: "\\explain", Type: SuggestKeyword, Detail: "explain query plan"},
 		{Text: "\\watch", Type: SuggestKeyword, Detail: "watch query at intervals"},
+		{Text: "\\for", Type: SuggestKeyword, Detail: "loop over a range"},
 		{Text: "\\timing", Type: SuggestKeyword, Detail: "toggle timing display"},
 		{Text: "\\set", Type: SuggestKeyword, Detail: "set session variable"},
 		{Text: "\\get", Type: SuggestKeyword, Detail: "get session variable"},

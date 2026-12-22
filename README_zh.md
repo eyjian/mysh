@@ -16,6 +16,7 @@
 - **结果导出** — 通过 `\export` 将查询结果导出为 CSV、JSON 或 Markdown 文件
 - **管道输出** — 通过 `\pipe` 将查询结果管道到系统命令（如 `\pipe grep pattern`）
 - **实时监控** — 通过 `\watch` 定期重执行查询，实时监控数据变化
+- **循环执行** — 通过 `\for` 对多张分表批量执行 SQL，每条语句单独输出结果
 - **查询计时** — 通过 `\timing` 开关查询执行耗时显示
 - **NULL 值区分** — NULL 值以灰色斜体显示，与空字符串明确区分
 - **SQL 别名** — 在配置文件中或交互式定义常用查询的快捷方式
@@ -212,6 +213,38 @@ mysh> \source /path/to/init.sql
 mysh> \sys date
 mysh> \! ls -la ~/backups/
 ```
+
+#### 循环执行（分表场景）
+
+物理分表时，用 `\for` 让同一条 SQL 依次作用于每张表。区间为闭区间，SQL 中用 `:var` 引用当前值（需要字符串时用 `:'var'`）。循环体内的语句逐条执行、逐条输出结果。
+
+```sql
+-- 语法：\for <变量> in <起始>..<结束> [SQL]
+-- 变量名可以带冒号写成 :i，与 SQL 中的引用写法一致
+
+-- 单行写法：对 t_table_0 ~ t_table_9 共 10 张表分别统计行数
+mysh> \for i in 0..9 select count(1) from t_table_:i;
+
+-- 多行写法：不写 SQL 直接回车，逐行输入循环体，以 done 结束（Ctrl+C 取消）
+mysh> \for i in 0..9
+    -> select count(1) from t_table_:i;
+    -> done
+
+-- 循环体可以包含多条语句，用 ; 分隔，每条语句都支持 \G、\j、\m 格式后缀
+mysh> \for i in 0..3
+    -> update orders_:i set status = 1 where created_at < '2026-01-01';
+    -> select count(1) from orders_:i where status = 1;
+    -> done
+
+-- 给所有分表加字段
+mysh> \for i in 0..63 alter table t_user_:i add column vip tinyint default 0;
+```
+
+说明：
+
+- 语句按顺序串行执行，适合省去对多张表的重复输入；需要并行执行时仍需借助外部脚本。
+- 循环整体会记入历史记录，按上方向键调出后可直接回车重新执行。
+- `\source` 加载的脚本文件和 `-e` 参数暂不支持 `\for`。
 
 #### 收藏查询
 
@@ -436,6 +469,7 @@ sessions:
 | `\fav run <name>` | 执行已收藏的查询 |
 | `\fav show <name>` | 查看收藏的 SQL（同 \fav \<name\>） |
 | `\format [type]` | 设置/查看输出格式（table, vertical, json, markdown） |
+| `\for <var> in <a>..<b> [SQL]` | 按闭区间循环执行 SQL，SQL 中用 `:var` 引用当前值；不带 SQL 时逐行输入循环体，以 `done` 结束 |
 | `\g [file]` | 执行上次查询，可选保存到文件 |
 | `\get <name>` | 查看会话变量值 |
 | `\gx` | 以垂直格式执行上次查询 |

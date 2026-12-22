@@ -659,7 +659,13 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			// pasted text had a trailing newline — the user already
 			// considers the SQL finished and expects results.
 			lastTrimmed := strings.TrimSpace(lastLine)
-			if strings.HasSuffix(lastTrimmed, ";") {
+			if m.inLoopBlock() {
+				// A pasted \for block runs once its closing "done" line is in
+				// the editor; body lines ending with ';' must not trigger it.
+				if strings.EqualFold(lastTrimmed, "done") {
+					return m.finishLoop()
+				}
+			} else if strings.HasSuffix(lastTrimmed, ";") {
 				// Combine all parts and execute
 				fullInput := strings.Join(append(m.multilineParts, lastLine), "\n")
 				m.multilineParts = nil
@@ -951,6 +957,12 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	trimmed := strings.TrimSpace(input)
 	if strings.HasPrefix(trimmed, "\\") {
 		return m.handleBackslashCommand(trimmed)
+	}
+
+	// Inside a \for block: every line is part of the body, even one ending
+	// with ';'. Only "done" closes the block and runs the loop.
+	if m.inLoopBlock() {
+		return m.handleLoopLine(input)
 	}
 
 	// Check for aliases (before SQL execution)
@@ -1317,6 +1329,9 @@ func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 	case "\\edit", "\\e":
 		m.deps.History.Append(strings.TrimSpace(cmd))
 		return m.handleEdit()
+
+	case "\\for":
+		return m.handleForCommand(cmd)
 
 	case "\\pipe", "\\|":
 		if len(parts) < 2 {
@@ -1704,8 +1719,13 @@ func (m Model) executeInput(input string, formatOverride output.Format) (tea.Mod
 	}
 
 	// Normalize table name casing in SQL before execution
-	execSQL := m.normalizeTableNames(substituted + ";")
+	return m.runSQL(m.normalizeTableNames(substituted+";"), input, formatOverride)
+}
 
+// runSQL asynchronously executes execSQL, which holds one or more semicolon-separated
+// statements. input is the raw statement text (without trailing semicolon), kept as
+// the last query and inspected for transaction control.
+func (m Model) runSQL(execSQL, input string, formatOverride output.Format) (tea.Model, tea.Cmd) {
 	// AUTOCOMMIT off: automatically begin a transaction before each statement
 	// (unless already in a transaction or the statement itself is BEGIN/COMMIT/ROLLBACK)
 	if !m.autoCommit && m.deps.Executor != nil && !m.deps.Executor.InTransaction() {
@@ -4280,6 +4300,10 @@ Backslash commands:
   \fav run <name>    Execute a saved favorite directly
   \fav show <name>   Show favorite SQL (same as \fav <name>)
   \format [type]    Set/show output format (table|vertical|json|markdown|sql)
+  \for <var> in <start>..<end> [SQL]  Run SQL once per value, substituting :var
+                       var may be written as :var; without SQL, type the
+                       body on the following lines and
+                       finish with "done" (Ctrl+C cancels the loop)
   \g [file]         Execute last query, optionally save to file
   \get <name>       Show session variable value
   \gx               Execute last query with vertical output

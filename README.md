@@ -18,6 +18,7 @@ An enhanced database command-line client that supports both MySQL and PostgreSQL
 - **Result Export** — Export query results to CSV, JSON, or Markdown files via `\export`
 - **Pipe to Commands** — Pipe query results to system commands via `\pipe` (e.g., `\pipe grep pattern`)
 - **Live Watch** — Periodically re-execute queries with `\watch` for real-time monitoring
+- **Loop Execution** — Run SQL against many sharded tables with `\for`, with a separate result per statement
 - **Query Timing** — Toggle execution time display with `\timing`
 - **NULL Display** — NULL values rendered in dim italic for clear visual distinction
 - **SQL Aliases** — Define shortcuts for frequently used queries in config or interactively
@@ -221,6 +222,38 @@ mysh> \source /path/to/init.sql
 mysh> \sys date
 mysh> \! ls -la ~/backups/
 ```
+
+#### Loop Execution (Sharded Tables)
+
+With physically sharded tables, `\for` runs the same SQL against each table. The range is inclusive, and the SQL refers to the current value as `:var` (use `:'var'` when a string is needed). Statements in the loop body run one by one, each with its own result.
+
+```sql
+-- Syntax: \for <var> in <start>..<end> [SQL]
+-- The variable may be written with its prefix (:i), matching its use in the SQL
+
+-- Inline form: count the rows of t_table_0 through t_table_9
+mysh> \for i in 0..9 select count(1) from t_table_:i;
+
+-- Block form: press Enter without SQL, type the body line by line, finish with done (Ctrl+C cancels)
+mysh> \for i in 0..9
+    -> select count(1) from t_table_:i;
+    -> done
+
+-- The body may hold several statements separated by ; each supports the \G, \j and \m format suffixes
+mysh> \for i in 0..3
+    -> update orders_:i set status = 1 where created_at < '2026-01-01';
+    -> select count(1) from orders_:i where status = 1;
+    -> done
+
+-- Add a column to every shard
+mysh> \for i in 0..63 alter table t_user_:i add column vip tinyint default 0;
+```
+
+Notes:
+
+- Statements run sequentially. The loop saves repetitive typing across tables; parallel execution still requires an external script.
+- The whole loop is stored in history, so it can be recalled with the Up arrow and re-run with Enter.
+- `\for` is not supported inside files loaded with `\source` or in `-e` arguments.
 
 #### Favorite Queries
 
@@ -488,6 +521,7 @@ Theme values use [lipgloss](https://github.com/charmbracelet/lipgloss) style syn
 | `\fav run <name>` | Execute a saved favorite |
 | `\fav show <name>` | Show favorite SQL (same as \fav \<name\>) |
 | `\format [type]` | Set/show output format (table, vertical, json, markdown) |
+| `\for <var> in <a>..<b> [SQL]` | Run SQL once per value of an inclusive range, `:var` refers to the current value; without SQL, type the body on the following lines and finish with `done` |
 | `\g [file]` | Execute last query, optionally save to file |
 | `\get <name>` | Show session variable value |
 | `\gx` | Execute last query with vertical output |
