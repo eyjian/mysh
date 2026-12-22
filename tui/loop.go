@@ -22,6 +22,15 @@ type loopSpec struct {
 	end     int // last value (inclusive)
 }
 
+// isLoopEnd reports whether line closes a \for block. The closing "done" is
+// accepted case-insensitively and with a trailing semicolon ("done;"), which
+// is easy to type out of habit after SQL statements.
+func isLoopEnd(line string) bool {
+	line = strings.TrimSpace(line)
+	line = strings.TrimSpace(strings.TrimSuffix(line, ";"))
+	return strings.EqualFold(line, "done")
+}
+
 // loopArgs returns the text of a "\for" command after the keyword.
 func loopArgs(cmd string) string {
 	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cmd), "\\for"))
@@ -72,7 +81,7 @@ func parseLoopHeader(cmd string) (spec loopSpec, body string, err error) {
 	}
 
 	body = strings.TrimSpace(skipFields(args, 3))
-	if lines := strings.Split(body, "\n"); len(lines) > 1 && strings.EqualFold(strings.TrimSpace(lines[len(lines)-1]), "done") {
+	if lines := strings.Split(body, "\n"); len(lines) > 1 && isLoopEnd(lines[len(lines)-1]) {
 		body = strings.TrimRight(strings.Join(lines[:len(lines)-1], "\n"), " \t\n")
 	}
 
@@ -128,7 +137,7 @@ func (m Model) handleForCommand(cmd string) (tea.Model, tea.Cmd) {
 // handleLoopLine buffers one body line of the \for block being entered.
 // The line has not been echoed yet.
 func (m Model) handleLoopLine(input string) (tea.Model, tea.Cmd) {
-	if strings.EqualFold(strings.TrimSpace(input), "done") {
+	if isLoopEnd(input) {
 		return m.finishLoop()
 	}
 	m.echoCommand(m.highlightDisplayEntry(input))

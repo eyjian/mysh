@@ -39,6 +39,9 @@ func TestParseLoopHeader(t *testing.T) {
 		// A recalled block: the body starts on the line after the header.
 		{input: "\\for :i in 0..9\nselect count(1) from t_:i\ndone", varName: "i", start: 0, end: 9, body: "select count(1) from t_:i"},
 		{input: "\\for :i in 0..9\nselect 1;\nselect 2;\ndone", varName: "i", start: 0, end: 9, body: "select 1;\nselect 2;"},
+		// The closing line may carry a semicolon.
+		{input: "\\for :i in 0..9\nselect count(1) from t_:i\ndone;", varName: "i", start: 0, end: 9, body: "select count(1) from t_:i"},
+		{input: "\\for :i in 0..9\nselect count(1) from t_:i\nDONE ;", varName: "i", start: 0, end: 9, body: "select count(1) from t_:i"},
 		// The variable may carry its reference prefix.
 		{input: `\for :i in 0..9 select :i`, varName: "i", start: 0, end: 9, body: `select :i`},
 		{input: `\for :shard in 1..2`, varName: "shard", start: 1, end: 2},
@@ -168,6 +171,21 @@ func TestLoopBlock_Cancel(t *testing.T) {
 	}
 	if !containsLine(m.output, "Loop cancelled.") {
 		t.Error("expected a cancellation message")
+	}
+}
+
+// The closing line may be typed with a semicolon; it must not become SQL.
+func TestLoopBlock_DoneWithSemicolon(t *testing.T) {
+	m := newTestModel()
+	m = enterLine(m, `\for i in 6..6`)
+	m = enterLine(m, `select count(1) from t_donate_helper_info_:i`)
+	m = enterLine(m, `done;`)
+
+	if !m.executing {
+		t.Fatalf("done; should close the loop (executing=%v parts=%v)", m.executing, m.multilineParts)
+	}
+	if want := "select count(1) from t_donate_helper_info_6"; m.lastQuery != want {
+		t.Errorf("lastQuery = %q, want %q", m.lastQuery, want)
 	}
 }
 

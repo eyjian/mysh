@@ -678,7 +678,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			if m.inLoopBlock() {
 				// A pasted \for block runs once its closing "done" line is in
 				// the editor; body lines ending with ';' must not trigger it.
-				if strings.EqualFold(lastTrimmed, "done") {
+				if isLoopEnd(lastLine) {
 					return m.finishLoop()
 				}
 			} else if strings.HasSuffix(lastTrimmed, ";") {
