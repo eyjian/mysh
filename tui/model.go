@@ -251,6 +251,9 @@ type execMultiResultMsg struct {
 	// perFormat[i] is the format override for stmts[i] (nil means use global format)
 	perFormat []output.Format
 	stopped   bool // true if execution was stopped by ON_ERROR_STOP
+	// echoStmts makes each statement echo before its result, as if typed in
+	// one by one (used by \for loops, whose statements are generated).
+	echoStmts bool
 }
 
 // editFinishedMsg is sent when the external editor (\edit) has exited.
@@ -325,7 +328,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.executing = false
 		m.execStart = time.Time{}
 		m.spinnerFrame = 0
-		if msg.err != nil {
+		if msg.err != nil && !msg.echoStmts {
 			m.addOutput(fmt.Sprintf("%s", msg.err))
 			if msg.stopped {
 				m.addOutput("Execution stopped (ON_ERROR_STOP is on).")
@@ -342,8 +345,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				} else {
 					stmtFmt = msg.format
 				}
+				if msg.echoStmts && i < len(msg.stmts) {
+					m.echoStatement(msg.stmts[i], stmtFmt)
+				}
 				if lastCmd := m.displayQueryResult(result, nil, stmtFmt); lastCmd != nil {
 					cmd = lastCmd
+				}
+			}
+			if msg.echoStmts && msg.err != nil {
+				// Results before the failure are shown above; the failed
+				// statement is the last one recorded in stmts.
+				m.addOutput("") // blank line between results
+				m.echoStatement(msg.stmts[len(msg.stmts)-1], msg.perFormat[len(msg.perFormat)-1])
+				m.addOutput(fmt.Sprintf("%s", msg.err))
+				if msg.stopped {
+					m.addOutput("Execution stopped (ON_ERROR_STOP is on).")
 				}
 			}
 		}
@@ -1719,13 +1735,14 @@ func (m Model) executeInput(input string, formatOverride output.Format) (tea.Mod
 	}
 
 	// Normalize table name casing in SQL before execution
-	return m.runSQL(m.normalizeTableNames(substituted+";"), input, formatOverride)
+	return m.runSQL(m.normalizeTableNames(substituted+";"), input, formatOverride, false)
 }
 
 // runSQL asynchronously executes execSQL, which holds one or more semicolon-separated
 // statements. input is the raw statement text (without trailing semicolon), kept as
-// the last query and inspected for transaction control.
-func (m Model) runSQL(execSQL, input string, formatOverride output.Format) (tea.Model, tea.Cmd) {
+// the last query and inspected for transaction control. With echoEach, every
+// statement is echoed above its result.
+func (m Model) runSQL(execSQL, input string, formatOverride output.Format, echoEach bool) (tea.Model, tea.Cmd) {
 	// AUTOCOMMIT off: automatically begin a transaction before each statement
 	// (unless already in a transaction or the statement itself is BEGIN/COMMIT/ROLLBACK)
 	if !m.autoCommit && m.deps.Executor != nil && !m.deps.Executor.InTransaction() {
@@ -1753,7 +1770,7 @@ func (m Model) runSQL(execSQL, input string, formatOverride output.Format) (tea.
 	// Check if input contains multiple statements (has internal semicolons)
 	// by attempting to split; if more than one, use ExecuteMulti
 	stmts, perFmt := m.splitStatementsWithFormats(execSQL)
-	if len(stmts) > 1 {
+	if len(stmts) > 1 || echoEach {
 		// Apply the outer formatOverride to the last statement only
 		// (e.g., "select 1; select 2\G" → only the 2nd result uses vertical)
 		if len(perFmt) > 0 && formatOverride != output.FormatTable {
@@ -1767,14 +1784,14 @@ func (m Model) runSQL(execSQL, input string, formatOverride output.Format) (tea.
 				for i, stmt := range stmts {
 					result, err := m.deps.Executor.Execute(context.Background(), stmt)
 					if err != nil {
-						if onErrorStop {
-							return execMultiResultMsg{results, err, output.FormatTable, stmts[:i+1], perFmt[:i+1], true}
+						return execMultiResultMsg{
+							results: results, err: err, stmts: stmts[:i+1], perFormat: perFmt[:i+1],
+							stopped: onErrorStop, echoStmts: echoEach,
 						}
-						return execMultiResultMsg{results, err, output.FormatTable, stmts[:i+1], perFmt[:i+1], false}
 					}
 					results = append(results, result)
 				}
-				return execMultiResultMsg{results, nil, output.FormatTable, stmts, perFmt, false}
+				return execMultiResultMsg{results: results, stmts: stmts, perFormat: perFmt, echoStmts: echoEach}
 			},
 			tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
 				return execTickMsg(t)

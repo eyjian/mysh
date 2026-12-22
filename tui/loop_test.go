@@ -1,8 +1,12 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 	"testing"
+
+	"github.com/eyjian/mysh/executor"
+	"github.com/eyjian/mysh/output"
 )
 
 func TestIsLoopHeader(t *testing.T) {
@@ -193,6 +197,77 @@ func TestLoop_PreservesSessionVariable(t *testing.T) {
 	}
 	if m.sessionVars["i"] != "kept" || m.sessionVars["tenant"] != "acme" {
 		t.Errorf("session variables = %v, want i and tenant untouched", m.sessionVars)
+	}
+}
+
+func countResult(n string) *executor.QueryResult {
+	return &executor.QueryResult{
+		Columns: []string{"count(1)"},
+		Rows:    [][]any{{n}},
+		IsQuery: true,
+	}
+}
+
+// Loop results read like statements typed in one by one: each statement is
+// echoed directly above its own result.
+func TestLoopResults_EchoStatementBeforeEachResult(t *testing.T) {
+	m := newTestModel()
+	m.executing = true
+	model, _ := m.Update(execMultiResultMsg{
+		results:   []*executor.QueryResult{countResult("5"), countResult("7")},
+		stmts:     []string{"select count(1) from t_table_0", "select count(1) from t_table_1"},
+		perFormat: []output.Format{output.FormatTable, output.FormatTable},
+		echoStmts: true,
+	})
+	out := strings.Join(model.(Model).output, "\n")
+
+	inOrder := []string{"select count(1) from t_table_0;", "| 5 ", "select count(1) from t_table_1;", "| 7 "}
+	pos := -1
+	for _, want := range inOrder {
+		idx := strings.Index(out[pos+1:], want)
+		if idx < 0 {
+			t.Fatalf("output lacks %q after position %d:\n%s", want, pos, out)
+		}
+		pos += 1 + idx
+	}
+}
+
+func TestLoopResults_EchoFailedStatement(t *testing.T) {
+	m := newTestModel()
+	m.executing = true
+	model, _ := m.Update(execMultiResultMsg{
+		results:   []*executor.QueryResult{countResult("5")},
+		err:       errors.New("Table 'db.t_table_1' doesn't exist"),
+		stmts:     []string{"select count(1) from t_table_0", "select count(1) from t_table_1"},
+		perFormat: []output.Format{output.FormatTable, output.FormatTable},
+		echoStmts: true,
+	})
+	out := strings.Join(model.(Model).output, "\n")
+
+	inOrder := []string{"select count(1) from t_table_0;", "| 5 ", "select count(1) from t_table_1;", "t_table_1' doesn't exist"}
+	pos := -1
+	for _, want := range inOrder {
+		idx := strings.Index(out[pos+1:], want)
+		if idx < 0 {
+			t.Fatalf("output lacks %q after position %d:\n%s", want, pos, out)
+		}
+		pos += 1 + idx
+	}
+}
+
+// Typed-in multi-statement input is echoed once as a whole; its results must
+// not repeat the statements.
+func TestMultiResults_TypedInputDoesNotEchoStatements(t *testing.T) {
+	m := newTestModel()
+	m.executing = true
+	model, _ := m.Update(execMultiResultMsg{
+		results:   []*executor.QueryResult{countResult("5")},
+		stmts:     []string{"select count(1) from t_table_0"},
+		perFormat: []output.Format{output.FormatTable},
+	})
+	out := strings.Join(model.(Model).output, "\n")
+	if strings.Contains(out, "select count(1) from t_table_0;") {
+		t.Errorf("statement should not be echoed for typed input:\n%s", out)
 	}
 }
 

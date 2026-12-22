@@ -225,7 +225,7 @@ mysh> \! ls -la ~/backups/
 
 #### Loop Execution (Sharded Tables)
 
-With physically sharded tables, `\for` runs the same SQL against each table. The range is inclusive, and the SQL refers to the current value as `:var` (use `:'var'` when a string is needed). Statements in the loop body run one by one, each with its own result.
+With physically sharded tables, `\for` runs the same SQL against each table. The range is inclusive, and the SQL refers to the current value as `:var` (use `:'var'` when a string is needed). Statements in the loop body run one by one, each echoed above its own result.
 
 ```sql
 -- Syntax: \for <var> in <start>..<end> [SQL]

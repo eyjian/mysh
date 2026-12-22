@@ -176,7 +176,21 @@ func (m Model) runLoop(header, body, original string) (tea.Model, tea.Cmd) {
 		m.addOutput(fmt.Sprintf("  Substituted: %s", expanded))
 	}
 
-	return m.runSQL(m.normalizeTableNames(expanded+";"), expanded, output.FormatTable)
+	return m.runSQL(m.normalizeTableNames(expanded+";"), expanded, output.FormatTable, true)
+}
+
+// echoStatement prints a statement above its result, in the same form as a
+// statement typed in by hand.
+func (m *Model) echoStatement(stmt string, formatOverride output.Format) {
+	stmt = strings.TrimSpace(stmt)
+	if stmt == "" {
+		return
+	}
+	terminator := ";"
+	if formatOverride != output.FormatTable {
+		terminator = formatSuffixString(formatOverride)
+	}
+	m.echoCommand(m.highlightDisplayEntry(stmt + terminator))
 }
 
 // expandLoop renders body once per value of the loop variable and joins the
