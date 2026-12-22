@@ -36,6 +36,9 @@ func TestParseLoopHeader(t *testing.T) {
 		wantErr bool
 	}{
 		{input: `\for i in 0..9`, varName: "i", start: 0, end: 9},
+		// A recalled block: the body starts on the line after the header.
+		{input: "\\for :i in 0..9\nselect count(1) from t_:i\ndone", varName: "i", start: 0, end: 9, body: "select count(1) from t_:i"},
+		{input: "\\for :i in 0..9\nselect 1;\nselect 2;\ndone", varName: "i", start: 0, end: 9, body: "select 1;\nselect 2;"},
 		// The variable may carry its reference prefix.
 		{input: `\for :i in 0..9 select :i`, varName: "i", start: 0, end: 9, body: `select :i`},
 		{input: `\for :shard in 1..2`, varName: "shard", start: 1, end: 2},

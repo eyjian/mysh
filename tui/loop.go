@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/eyjian/mysh/output"
 
@@ -21,6 +22,11 @@ type loopSpec struct {
 	end     int // last value (inclusive)
 }
 
+// loopArgs returns the text of a "\for" command after the keyword.
+func loopArgs(cmd string) string {
+	return strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cmd), "\\for"))
+}
+
 // isLoopHeader reports whether line starts a \for loop ("\for" followed by
 // whitespace). It must not match other commands such as \format.
 func isLoopHeader(line string) bool {
@@ -36,7 +42,7 @@ func isLoopHeader(line string) bool {
 // carries only the header. A body whose last line is "done" has that line
 // removed, so a whole block recalled from history parses as well.
 func parseLoopHeader(cmd string) (spec loopSpec, body string, err error) {
-	args := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(cmd), "\\for"))
+	args := loopArgs(cmd)
 	fields := strings.Fields(args)
 	if len(fields) < 3 || !strings.EqualFold(fields[1], "in") {
 		return spec, "", fmt.Errorf("usage: \\for <var> in <start>..<end> [SQL]")
@@ -84,7 +90,7 @@ func (m Model) inLoopBlock() bool {
 // collected as the body until "done". "\for" alone cancels a block being
 // entered. The command line has already been echoed by the caller.
 func (m Model) handleForCommand(cmd string) (tea.Model, tea.Cmd) {
-	if strings.TrimSpace(strings.TrimPrefix(cmd, "\\for")) == "" {
+	if loopArgs(cmd) == "" {
 		if m.inLoopBlock() {
 			m.multilineParts = nil
 			m.addOutput("Loop cancelled.")
@@ -231,15 +237,22 @@ func isSpace(b byte) bool {
 	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-// skipFields returns s with its first n whitespace-separated fields removed.
+// skipFields returns s with its first n whitespace-separated fields removed,
+// using the same separators as strings.Fields (spaces, tabs and newlines).
 func skipFields(s string, n int) string {
-	for ; n > 0; n-- {
-		s = strings.TrimLeft(s, " \t")
-		if i := strings.IndexAny(s, " \t"); i >= 0 {
-			s = s[i:]
-		} else {
-			s = ""
+	inField := false
+	for i, r := range s {
+		if unicode.IsSpace(r) {
+			inField = false
+			continue
+		}
+		if !inField {
+			if n == 0 {
+				return s[i:]
+			}
+			n--
+			inField = true
 		}
 	}
-	return s
+	return ""
 }
