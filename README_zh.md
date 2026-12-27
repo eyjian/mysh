@@ -101,6 +101,7 @@ mysh postgres://postgres:password@127.0.0.1:5432/mydb  # PostgreSQL
 | `-p` | (空) | 数据库密码 |
 | `-d` | (空) | 默认数据库 |
 | `-N` | 关 | 不在结果中显示列名 |
+| `-w`, `--read-write` | 关 | 允许写操作（INSERT/UPDATE/DELETE/DDL 等）。mysh 默认以**只读**模式运行，只允许 `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` 等查询 |
 | `--config` | `~/.mysh.yaml` | 配置文件路径 |
 | `--version` | — | 打印版本号 |
 | `--help` | — | 打印帮助信息 |

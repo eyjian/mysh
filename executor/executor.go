@@ -33,24 +33,94 @@ func (e *SafeUpdateError) Error() string {
 	return fmt.Sprintf("Safe update mode: statement blocked (no WHERE/LIMIT clause): %s", e.Query)
 }
 
-// Executor handles SQL statement execution.
-type Executor struct {
-	pool           *connection.Pool
-	meta           *metadata.Cache
-	cancel         context.CancelFunc
-	safeUpdates    bool          // when true, block UPDATE/DELETE without WHERE/LIMIT
-	slowThreshold  time.Duration // queries slower than this are flagged (0 = disabled)
-	txConn         *sql.Conn     // dedicated connection for transaction mode (nil when not in tx)
-	inTransaction  bool          // true when inside a BEGIN..COMMIT/ROLLBACK block
+// ReadOnlyError is returned when a statement is blocked by read-only mode.
+type ReadOnlyError struct {
+	Query  string
+	Reason string // why the statement is considered a write
 }
 
-// New creates a new SQL executor.
+func (e *ReadOnlyError) Error() string {
+	return fmt.Sprintf("Read-only mode: statement blocked (%s): %s. Restart mysh with --read-write to allow writes",
+		e.Reason, e.Query)
+}
+
+// readOnlyHeads lists the statement verbs that may run in read-only mode.
+// Anything whose first keyword is not in this list is rejected, so statements
+// unknown to this list fail closed.
+var readOnlyHeads = map[string]bool{
+	"SELECT":   true,
+	"SHOW":     true,
+	"DESCRIBE": true,
+	"DESC":     true,
+	"EXPLAIN":  true,
+	"WITH":     true,
+	"TABLE":    true, // PostgreSQL/MariaDB shorthand for SELECT * FROM
+	"VALUES":   true, // PostgreSQL VALUES (...), a plain row source
+}
+
+// readOnlyWriteVerbs lists verbs that modify data or schema. A WITH or EXPLAIN
+// statement containing any of them is rejected, since both can wrap a write
+// (data-modifying CTEs in PostgreSQL, EXPLAIN ANALYZE <DML> really executes it).
+// A verb directly followed by "(" is a function call (e.g. REPLACE(...)) and
+// does not count.
+var readOnlyWriteVerbs = map[string]bool{
+	"INSERT": true, "UPDATE": true, "DELETE": true, "MERGE": true, "REPLACE": true,
+	"CREATE": true, "DROP": true, "ALTER": true, "TRUNCATE": true, "RENAME": true,
+	"GRANT": true, "REVOKE": true, "CALL": true,
+}
+
+// readOnlySideEffectFuncs lists functions that change server state even when
+// called from a SELECT (sequences, locks, admin actions).
+var readOnlySideEffectFuncs = map[string]bool{
+	// PostgreSQL
+	"NEXTVAL": true, "SETVAL": true, "TXID_CURRENT": true, "PG_CURRENT_XACT_ID": true,
+	"PG_TERMINATE_BACKEND": true, "PG_CANCEL_BACKEND": true, "PG_RELOAD_CONF": true,
+	"PG_STAT_RESET": true, "PG_STAT_RESET_SHARED": true, "PG_STAT_RESET_SINGLE_TABLE_STATS": true,
+	"PG_ROTATE_LOGFILE": true, "PG_SWITCH_WAL": true, "PG_SWITCH_XLOG": true,
+	"PG_CREATE_RESTORE_POINT": true, "PG_CHECKPOINT": true,
+	"PG_START_BACKUP": true, "PG_STOP_BACKUP": true,
+	"PG_ADVISORY_LOCK": true, "PG_ADVISORY_XACT_LOCK": true,
+	"PG_TRY_ADVISORY_LOCK": true, "PG_TRY_ADVISORY_XACT_LOCK": true,
+	"LO_IMPORT": true, "LO_EXPORT": true, "LO_UNLINK": true, "LO_CREATE": true, "LO_CREAT": true,
+	"PG_DROP_REPLICATION_SLOT": true, "PG_CREATE_PHYSICAL_REPLICATION_SLOT": true,
+	"PG_CREATE_LOGICAL_REPLICATION_SLOT": true, "PG_REPLICATION_ORIGIN_ADVANCE": true,
+	"PG_LOGICAL_EMIT_MESSAGE": true, "SET_CONFIG": true,
+	"PG_FILE_WRITE": true, "PG_FILE_RENAME": true, "PG_FILE_UNLINK": true,
+	// MySQL
+	"GET_LOCK": true, "RELEASE_LOCK": true, "RELEASE_ALL_LOCKS": true,
+}
+
+// Executor handles SQL statement execution.
+type Executor struct {
+	pool          *connection.Pool
+	meta          *metadata.Cache
+	cancel        context.CancelFunc
+	safeUpdates   bool          // when true, block UPDATE/DELETE without WHERE/LIMIT
+	readOnly      bool          // when true, block every statement that is not a read
+	slowThreshold time.Duration // queries slower than this are flagged (0 = disabled)
+	txConn        *sql.Conn     // dedicated connection for transaction mode (nil when not in tx)
+	inTransaction bool          // true when inside a BEGIN..COMMIT/ROLLBACK block
+}
+
+// New creates a new SQL executor. It starts in read-only mode; call
+// SetReadOnly(false) to allow writes.
 func New(pool *connection.Pool, meta *metadata.Cache) *Executor {
 	return &Executor{
 		pool:          pool,
 		meta:          meta,
+		readOnly:      true,
 		slowThreshold: 0, // disabled by default
 	}
+}
+
+// SetReadOnly enables or disables read-only mode.
+func (e *Executor) SetReadOnly(enabled bool) {
+	e.readOnly = enabled
+}
+
+// ReadOnly returns whether read-only mode is enabled.
+func (e *Executor) ReadOnly() bool {
+	return e.readOnly
 }
 
 // SetSafeUpdates enables or disables safe-updates mode.
@@ -81,6 +151,13 @@ func (e *Executor) Execute(ctx context.Context, query string) (*QueryResult, err
 	// Check safe-updates before execution
 	if e.safeUpdates {
 		if err := e.checkSafeUpdates(query); err != nil {
+			return nil, err
+		}
+	}
+
+	// Check read-only mode before anything reaches the database
+	if e.readOnly {
+		if err := e.checkReadOnly(query); err != nil {
 			return nil, err
 		}
 	}
@@ -160,6 +237,245 @@ func (e *Executor) checkSafeUpdates(query string) error {
 	}
 
 	return nil
+}
+
+// checkReadOnly rejects every statement that is not a plain read.
+//
+// It is a whitelist: only SELECT/SHOW/DESCRIBE/EXPLAIN/WITH (plus USE and
+// COMMIT/ROLLBACK, which never write) may pass. Reads that do write on the
+// server are rejected as well: SELECT ... INTO OUTFILE, locking reads,
+// side-effecting functions, writes wrapped in WITH or EXPLAIN, and several
+// statements in one string.
+func (e *Executor) checkReadOnly(query string) error {
+	upper := strings.ToUpper(normalizeForClassify(query))
+	upper = strings.TrimSuffix(strings.TrimSpace(upper), ";")
+	upper = strings.TrimSpace(upper)
+
+	if upper == "" {
+		return nil
+	}
+	if strings.Contains(upper, ";") {
+		return &ReadOnlyError{Query: truncate(query, 80), Reason: "multiple statements in one string"}
+	}
+	if e.isBeginStatement(upper) {
+		return &ReadOnlyError{Query: truncate(query, 80), Reason: "transactions"}
+	}
+	if e.isCommitStatement(upper) || e.isRollbackStatement(upper) {
+		return nil
+	}
+	if _, ok := parseUseStatement(query); ok {
+		return nil
+	}
+
+	head := firstWord(upper)
+	if !readOnlyHeads[head] {
+		return &ReadOnlyError{Query: truncate(query, 80), Reason: "only read statements are allowed"}
+	}
+
+	// WITH and EXPLAIN can wrap a write; reject any write verb inside them.
+	if head == "WITH" || head == "EXPLAIN" {
+		if w := findWord(upper, readOnlyWriteVerbs, false); w != "" {
+			return &ReadOnlyError{Query: truncate(query, 80), Reason: w + " inside " + head}
+		}
+	}
+
+	// SELECT ... INTO OUTFILE/DUMPFILE writes a file on the server.
+	if hasWord(upper, "INTO") && (hasWord(upper, "OUTFILE") || hasWord(upper, "DUMPFILE")) {
+		return &ReadOnlyError{Query: truncate(query, 80), Reason: "INTO OUTFILE/DUMPFILE"}
+	}
+
+	// Locking reads (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE) take locks
+	// that block writers, and database read-only transactions reject them too.
+	if isLockingRead(upper) {
+		return &ReadOnlyError{Query: truncate(query, 80), Reason: "locking read"}
+	}
+
+	if fn := findWord(upper, readOnlySideEffectFuncs, true); fn != "" {
+		return &ReadOnlyError{Query: truncate(query, 80), Reason: "function " + fn}
+	}
+
+	return nil
+}
+
+// normalizeForClassify rewrites a SQL statement so that keyword-based
+// classification cannot be fooled: string literals and quoted identifiers are
+// blanked out and comments dropped. MySQL's executable /*! ... */ comments
+// keep their content, because the server executes it. Backslashes are not
+// treated as escapes; that can only mask more text, never less.
+func normalizeForClassify(query string) string {
+	var b strings.Builder
+	b.Grow(len(query))
+	n := len(query)
+
+	isSpace := func(c byte) bool {
+		return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0b || c == 0x0c
+	}
+	skipLine := func(i int) int {
+		for i < n && query[i] != '\n' {
+			i++
+		}
+		return i
+	}
+
+	for i := 0; i < n; {
+		c := query[i]
+		switch c {
+		case '\'', '"', '`':
+			// Blank the whole literal, including the quotes.
+			i++
+			for i < n && query[i] != c {
+				i++
+			}
+			if i < n {
+				i++
+			}
+			b.WriteByte(' ')
+		case '#':
+			i = skipLine(i + 1)
+			b.WriteByte(' ')
+		case '-':
+			// "--" starts a comment only when followed by whitespace or EOL.
+			if i+1 < n && query[i+1] == '-' && (i+2 >= n || isSpace(query[i+2])) {
+				i = skipLine(i + 2)
+				b.WriteByte(' ')
+				continue
+			}
+			b.WriteByte(c)
+			i++
+		case '/':
+			if i+1 < n && query[i+1] == '*' {
+				if i+2 < n && query[i+2] == '!' {
+					// Executable comment: drop only the "/*!NNNNN" opener.
+					i += 3
+					for i < n && query[i] >= '0' && query[i] <= '9' {
+						i++
+					}
+					continue
+				}
+				depth := 1
+				i += 2
+				for i < n && depth > 0 {
+					if i+1 < n && query[i] == '/' && query[i+1] == '*' {
+						depth++
+						i += 2
+						continue
+					}
+					if i+1 < n && query[i] == '*' && query[i+1] == '/' {
+						depth--
+						i += 2
+						continue
+					}
+					i++
+				}
+				b.WriteByte(' ')
+				continue
+			}
+			b.WriteByte(c)
+			i++
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+func isWordByte(c byte) bool {
+	return c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+// firstWord returns the leading [A-Za-z0-9_] word of s, or "".
+func firstWord(s string) string {
+	for i := 0; i < len(s); {
+		if !isWordByte(s[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && isWordByte(s[j]) {
+			j++
+		}
+		return s[i:j]
+	}
+	return ""
+}
+
+// words splits an uppercased, normalized statement into its words.
+func words(s string) []string {
+	var out []string
+	for i := 0; i < len(s); {
+		if !isWordByte(s[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && isWordByte(s[j]) {
+			j++
+		}
+		out = append(out, s[i:j])
+		i = j
+	}
+	return out
+}
+
+// hasWord reports whether s contains w as a whole word.
+func hasWord(s, w string) bool {
+	for _, x := range words(s) {
+		if x == w {
+			return true
+		}
+	}
+	return false
+}
+
+// findWord returns the first word of s that is in set and, when call is true,
+// is directly followed by "(" (a function call). It returns "" when there is
+// no match.
+func findWord(s string, set map[string]bool, call bool) string {
+	for i := 0; i < len(s); {
+		if !isWordByte(s[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(s) && isWordByte(s[j]) {
+			j++
+		}
+		if set[s[i:j]] {
+			k := j
+			for k < len(s) && (s[k] == ' ' || s[k] == '\t' || s[k] == '\r' || s[k] == '\n') {
+				k++
+			}
+			if !call || (k < len(s) && s[k] == '(') {
+				return s[i:j]
+			}
+		}
+		i = j
+	}
+	return ""
+}
+
+// isLockingRead reports whether an uppercased, normalized SELECT ends in a
+// locking clause: FOR UPDATE / FOR SHARE / FOR NO KEY UPDATE / FOR KEY SHARE
+// (PostgreSQL and MySQL 8) or LOCK IN SHARE MODE (MySQL 5.7).
+func isLockingRead(upper string) bool {
+	words := words(upper)
+	for i, w := range words {
+		switch w {
+		case "FOR":
+			if i+1 < len(words) {
+				switch words[i+1] {
+				case "UPDATE", "SHARE", "NO", "KEY":
+					return true
+				}
+			}
+		case "LOCK":
+			if i+3 < len(words) && words[i+1] == "IN" && words[i+2] == "SHARE" && words[i+3] == "MODE" {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // stripComments removes SQL comments from the beginning of a query.
@@ -518,7 +834,7 @@ func parseUseStatement(query string) (string, bool) {
 }
 
 // unquoteIdentifier strips the surrounding quote character qc from s and
-// unescapes doubled quotes (e.g. ``a``b`` → `a`b`).
+// unescapes doubled quotes (e.g. “a“b“ → `a`b`).
 func unquoteIdentifier(s string, qc byte) (string, bool) {
 	if len(s) < 2 || s[0] != qc {
 		return "", false

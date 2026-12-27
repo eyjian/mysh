@@ -2027,6 +2027,9 @@ func (m *Model) displayQueryResult(result *executor.QueryResult, err error, form
 		if _, ok := err.(*executor.SafeUpdateError); ok {
 			m.addOutput(fmt.Sprintf("\033[33m⚠ %s\033[0m", errMsg))
 			m.addOutput(fmt.Sprintf("\033[2mHint: Use \\safe-updates to toggle, or add WHERE/LIMIT clause.\033[0m"))
+		} else if _, ok := err.(*executor.ReadOnlyError); ok {
+			m.addOutput(fmt.Sprintf("\033[33m⚠ %s\033[0m", errMsg))
+			m.addOutput(fmt.Sprintf("\033[2mHint: mysh is running in read-only mode; restart it with -w / --read-write to allow writes.\033[0m"))
 		} else if m.verboseMode {
 			// Verbose mode: show full error with type info
 			m.addOutput(fmt.Sprintf("\033[31mERROR (%T):\033[0m %s", err, errMsg))
@@ -4076,6 +4079,13 @@ func (m Model) formatStatus() string {
 	sb.WriteString(fmt.Sprintf("\nOutput format: %s\n", m.deps.Formatter.CurrentFormat()))
 	if m.safeUpdates {
 		sb.WriteString("Safe updates: ON\n")
+	}
+	if m.deps.Executor != nil {
+		if m.deps.Executor.ReadOnly() {
+			sb.WriteString("Access mode: read-only\n")
+		} else {
+			sb.WriteString("Access mode: read-write\n")
+		}
 	}
 	if m.resultTitle != "" {
 		sb.WriteString(fmt.Sprintf("Title: %s\n", m.resultTitle))

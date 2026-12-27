@@ -192,6 +192,25 @@ func TestCleanup_NilDeps(t *testing.T) {
 	cleanup(deps)
 }
 
+func TestParseArgs_ReadWrite(t *testing.T) {
+	resetFlags()
+	if flagReadWrite {
+		t.Error("read-write should be off (read-only) by default")
+	}
+	os.Args = []string{"mysh", "--read-write"}
+	parseArgs()
+	if !flagReadWrite {
+		t.Error("flagReadWrite = false after --read-write, want true")
+	}
+
+	resetFlags()
+	os.Args = []string{"mysh", "-w"}
+	parseArgs()
+	if !flagReadWrite {
+		t.Error("flagReadWrite = false after -w, want true")
+	}
+}
+
 // resetFlags resets global flag variables to zero values.
 func resetFlags() {
 	flagHost = ""
@@ -203,6 +222,7 @@ func resetFlags() {
 	flagAutoVerticalOutput = false
 	flagFormat = ""
 	flagCharset = ""
+	flagReadWrite = false
 }
 
 func TestParseDSN_Full(t *testing.T) {

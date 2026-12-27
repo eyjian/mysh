@@ -42,6 +42,7 @@ var (
 	flagCharset            string
 	flagPageSize           = -1 // -1 means not set, 0 means no pagination
 	flagSafeUpdates        bool
+	flagReadWrite          bool // when true, allow write statements (default: read-only)
 	flagSlowThreshold      = -1 // -1 means not set, 0 means disabled
 	flagConnTimeout        = -1 // -1 means not set, 0 means default 30s
 	flagSSHHost            string
@@ -152,6 +153,10 @@ func main() {
 	}
 	fmt.Fprintf(os.Stderr, "OK\n")
 
+	if !flagReadWrite {
+		fmt.Fprintf(os.Stderr, "Read-only mode: write statements are blocked (use --read-write to allow them)\n")
+	}
+
 	// If -e flag is provided, execute the statement and exit (non-interactive mode)
 	if flagExecute != "" {
 		os.Exit(execBatch(pool, flagExecute))
@@ -169,8 +174,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "Warning: failed to load history: %s\n", err)
 	}
 
-	// Step 5: Initialize executor
+	// Step 5: Initialize executor (read-only unless --read-write was given)
 	exec := executor.New(pool, meta)
+	exec.SetReadOnly(!flagReadWrite)
 
 	// Apply safety settings from config and CLI flags
 	if cfg.Safety.SafeUpdates || flagSafeUpdates {
@@ -286,6 +292,7 @@ func main() {
 // Returns 0 on success, 1 on error.
 func execBatch(pool *connection.Pool, statements string) int {
 	exec := executor.New(pool, nil)
+	exec.SetReadOnly(!flagReadWrite)
 	// Use format from --format flag, default to table
 	outFmt := output.FormatTable
 	if flagFormat != "" {
@@ -329,7 +336,7 @@ func execBatch(pool *connection.Pool, statements string) int {
 }
 
 // parseArgs parses simple command-line flags.
-// Supported: -h host, -P port, -u user, -p password, -D database, -e statement
+// Supported: -h host, -P port, -u user, -p password, -D database, -e statement, -w (read-write)
 func parseArgs() error {
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
@@ -395,6 +402,8 @@ func parseArgs() error {
 			}
 		case "-U", "--safe-updates":
 			flagSafeUpdates = true
+		case "-w", "--read-write":
+			flagReadWrite = true
 		case "--slow-threshold":
 			if i+1 < len(args) {
 				fmt.Sscanf(args[i+1], "%d", &flagSlowThreshold)
@@ -477,6 +486,7 @@ func parseArgs() error {
 //	127.0.0.1:3306/testdb
 //	127.0.0.1/testdb
 //	testdb
+//
 // isDSNArg checks if the argument looks like a DSN connection string
 // rather than a plain database name.
 // Supports both MySQL-style (user:pass@tcp(host:port)/db) and
@@ -678,6 +688,7 @@ Options:
       --no-auto-vertical-output  Disable auto vertical output (default)
       --page-size <n>     Result pagination rows (0 = no pagination, default: 0)
   -U, --safe-updates      Block UPDATE/DELETE without WHERE or LIMIT
+  -w, --read-write        Allow write statements (default: read-only, only queries are allowed)
       --slow-threshold <s>  Slow query warning threshold in seconds (0 = disabled)
       --connect-timeout <s>  Connection/query timeout in seconds (default: 30)
       --ssh-host <host>  SSH tunnel host (jump server)

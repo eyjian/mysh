@@ -105,6 +105,7 @@ mysh postgres://postgres:password@127.0.0.1:5432/mydb  # PostgreSQL
 | `-p` | (empty) | Database password |
 | `-d` | (empty) | Default database |
 | `-N` | off | Don't write column names in results |
+| `-w`, `--read-write` | off | Allow write statements (INSERT/UPDATE/DELETE/DDL...). By default mysh runs **read-only**: only queries such as `SELECT`/`SHOW`/`DESCRIBE`/`EXPLAIN` are allowed |
 | `--config` | `~/.mysh.yaml` | Config file path |
 | `--ssh-host` | — | SSH tunnel host (jump server) |
 | `--ssh-port` | `22` | SSH tunnel port |

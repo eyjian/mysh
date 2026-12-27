@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -213,11 +214,11 @@ func TestParseUseStatement(t *testing.T) {
 		{"use mydb -- trailing comment", "mydb", true},
 		{"-- leading comment\nuse mydb", "mydb", true},
 		{"/* block */ use mydb", "mydb", true},
-		{"use", "", false},                  // no target
-		{"use ;", "", false},                // no target
-		{"USE `unterminated", "", false},    // unterminated quote
-		{"USE `db` extra", "", false},       // junk after quoted identifier
-		{"SELECT DATABASE()", "", false},    // not a USE statement
+		{"use", "", false},               // no target
+		{"use ;", "", false},             // no target
+		{"USE `unterminated", "", false}, // unterminated quote
+		{"USE `db` extra", "", false},    // junk after quoted identifier
+		{"SELECT DATABASE()", "", false}, // not a USE statement
 		{"INSERT INTO t VALUES ('use x')", "", false},
 		{"", "", false},
 		{"   ", "", false},
@@ -567,6 +568,165 @@ func TestSafeUpdateError_Message(t *testing.T) {
 	msg := err.Error()
 	if msg == "" {
 		t.Error("SafeUpdateError.Error() should not be empty")
+	}
+}
+
+// ---- Read-only tests ----
+
+func TestReadOnly_DefaultOn(t *testing.T) {
+	e := New(nil, nil)
+	if !e.ReadOnly() {
+		t.Error("ReadOnly should be on by default")
+	}
+}
+
+func TestReadOnly_SetOnOff(t *testing.T) {
+	e := New(nil, nil)
+	e.SetReadOnly(false)
+	if e.ReadOnly() {
+		t.Error("ReadOnly should be off after SetReadOnly(false)")
+	}
+	e.SetReadOnly(true)
+	if !e.ReadOnly() {
+		t.Error("ReadOnly should be on after SetReadOnly(true)")
+	}
+}
+
+func TestCheckReadOnly_Allowed(t *testing.T) {
+	e := New(nil, nil)
+	allowed := []string{
+		"SELECT 1",
+		"SELECT * FROM users WHERE id = 1",
+		"select name, replace(name, 'a', 'b') from users",
+		"SELECT 'DELETE FROM users' AS x",
+		"SELECT `delete`, \"update\" FROM t",
+		"SHOW TABLES",
+		"SHOW CREATE TABLE users",
+		"DESCRIBE users",
+		"DESC users",
+		"EXPLAIN SELECT * FROM users",
+		"EXPLAIN ANALYZE SELECT * FROM users",
+		"EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM users",
+		"WITH cte AS (SELECT id FROM users) SELECT * FROM cte",
+		"TABLE users",
+		"VALUES (1), (2)",
+		"USE mydb",
+		"COMMIT",
+		"ROLLBACK",
+		"",
+		"   ",
+		";",
+		"-- just a comment\nSELECT 1",
+		"/* block */ /* nested /* comment */ */ SELECT 1",
+		"# comment\nSELECT 1",
+		"SELECT 1 -- trailing comment\n",
+		"SELECT 1 /* trailing comment */",
+		"SELECT 1;",
+		"SELECT * FROM updates",
+		"SELECT * FROM update_queue",
+		"SELECT * FROM t WHERE 1--1 = 0",
+		"SELECT * FROM `for update`",
+	}
+	for _, q := range allowed {
+		if err := e.checkReadOnly(q); err != nil {
+			t.Errorf("checkReadOnly(%q) = %v, want nil", q, err)
+		}
+	}
+}
+
+func TestCheckReadOnly_Blocked(t *testing.T) {
+	e := New(nil, nil)
+	blocked := map[string]string{
+		"INSERT INTO users VALUES (1)":             "write statement",
+		"UPDATE users SET name = 'x' WHERE id = 1": "write statement",
+		"DELETE FROM users WHERE id = 1":           "write statement",
+		"REPLACE INTO users VALUES (1)":            "write statement",
+		"CREATE TABLE t (id INT)":                  "DDL",
+		"ALTER TABLE t ADD COLUMN c INT":           "DDL",
+		"DROP TABLE t":                             "DDL",
+		"TRUNCATE TABLE t":                         "DDL",
+		"GRANT SELECT ON t TO u":                   "privilege",
+		"REVOKE SELECT ON t FROM u":                "privilege",
+		"RENAME TABLE t TO t2":                     "DDL",
+		"CALL proc(1)":                             "procedure",
+		"SET @x = 1":                               "session",
+		"SET GLOBAL x = 1":                         "global",
+		"BEGIN":                                    "transaction",
+		"START TRANSACTION":                        "transaction",
+		"begin":                                    "transaction",
+		"LOCK TABLES t WRITE":                      "lock",
+		"FLUSH PRIVILEGES":                         "admin",
+		"KILL 42":                                  "admin",
+		"COPY t TO '/tmp/t.csv'":                   "server file",
+		"VACUUM":                                   "maintenance",
+		"ANALYZE t":                                "maintenance",
+		"  DELETE FROM users":                      "leading whitespace",
+		"-- comment\nDELETE FROM users":            "leading comment",
+		"/* comment */ DELETE FROM users":          "leading block comment",
+		"/*!50000 DELETE FROM users */":            "executable comment",
+		"/*! TRUNCATE TABLE users */":              "executable comment",
+		"WITH x AS (SELECT 1) INSERT INTO t SELECT * FROM x":    "write in WITH",
+		"WITH x AS (DELETE FROM a RETURNING *) SELECT * FROM x": "data-modifying CTE",
+		"EXPLAIN ANALYZE DELETE FROM users":                     "write in EXPLAIN",
+		"EXPLAIN (ANALYZE) UPDATE t SET x = 1":                  "write in EXPLAIN",
+		"SELECT * FROM t INTO OUTFILE '/tmp/x'":                 "server file write",
+		"SELECT * FROM t INTO DUMPFILE '/tmp/x'":                "server file write",
+		"SELECT * FROM t WHERE id = 1 FOR UPDATE":               "locking read",
+		"SELECT * FROM t FOR SHARE":                             "locking read",
+		"SELECT * FROM t FOR NO KEY UPDATE":                     "locking read",
+		"SELECT * FROM t LOCK IN SHARE MODE":                    "locking read",
+		"SELECT nextval('seq')":                                 "sequence",
+		"SELECT setval('seq', 100)":                             "sequence",
+		"SELECT pg_terminate_backend(42)":                       "admin function",
+		"SELECT GET_LOCK('x', 10)":                              "lock function",
+		"SELECT 1; DELETE FROM users":                           "multiple statements",
+	}
+	for q, kind := range blocked {
+		err := e.checkReadOnly(q)
+		if err == nil {
+			t.Errorf("checkReadOnly(%q) = nil, want ReadOnlyError (%s)", q, kind)
+			continue
+		}
+		if _, ok := err.(*ReadOnlyError); !ok {
+			t.Errorf("checkReadOnly(%q) error type = %T, want *ReadOnlyError", q, err)
+		}
+	}
+}
+
+func TestExecute_ReadOnlyBlocksBeforeReachingPool(t *testing.T) {
+	// pool is nil: reaching it would panic, so a clean error proves the
+	// statement was blocked up front.
+	e := New(nil, nil)
+	_, err := e.Execute(context.Background(), "DELETE FROM users")
+	if _, ok := err.(*ReadOnlyError); !ok {
+		t.Fatalf("Execute(DELETE) error = %v (%T), want *ReadOnlyError", err, err)
+	}
+}
+
+func TestReadOnlyError_Message(t *testing.T) {
+	err := &ReadOnlyError{Query: "DELETE FROM users", Reason: "only read statements are allowed"}
+	msg := err.Error()
+	if !strings.Contains(msg, "Read-only mode") || !strings.Contains(msg, "--read-write") {
+		t.Errorf("ReadOnlyError.Error() = %q, want it to name the mode and the flag", msg)
+	}
+}
+
+func TestNormalizeForClassify(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"SELECT 'a b'", "SELECT  "},
+		{"SELECT \"x\"", "SELECT  "},
+		{"SELECT `x y`", "SELECT  "},
+		{"-- c\nSELECT 1", " \nSELECT 1"},
+		{"# c\nSELECT 1", " \nSELECT 1"},
+		{"SELECT 1 -- c", "SELECT 1  "},
+		{"SELECT /* c */ 1", "SELECT   1"},
+		{"SELECT /*!50000 1 */", "SELECT  1 */"},
+		{"SELECT '\\' ; DELETE FROM t", "SELECT   ; DELETE FROM t"},
+	}
+	for _, c := range cases {
+		if got := normalizeForClassify(c.in); got != c.want {
+			t.Errorf("normalizeForClassify(%q) = %q, want %q", c.in, got, c.want)
+		}
 	}
 }
 
