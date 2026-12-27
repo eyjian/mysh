@@ -126,9 +126,9 @@ func TestLoopBlock_RunsOnDone(t *testing.T) {
 		t.Error("loop should leave block mode after done")
 	}
 
-	entries := m.deps.History.Entries()
-	if len(entries) != 1 || !strings.HasPrefix(entries[0], `\for i in 0..2`) || !strings.HasSuffix(entries[0], "done") {
-		t.Errorf("history = %q, want the loop as typed", entries)
+	// The loop is kept in history only once it has run without error.
+	if entries := m.deps.History.Entries(); len(entries) != 0 {
+		t.Errorf("history before the loop has run = %q, want none yet", entries)
 	}
 }
 

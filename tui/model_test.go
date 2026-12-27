@@ -1,12 +1,14 @@
 package tui
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/eyjian/mysh/completer"
 	"github.com/eyjian/mysh/config"
 	"github.com/eyjian/mysh/editor"
+	"github.com/eyjian/mysh/executor"
 	"github.com/eyjian/mysh/history"
 	"github.com/eyjian/mysh/output"
 
@@ -816,6 +818,270 @@ func TestHandleEnter_BackslashCommand(t *testing.T) {
 	}
 }
 
+// --- history navigation (Up/Down) tests ---
+
+func pressKey(m Model, keyType tea.KeyType) Model {
+	model, _ := m.Update(tea.KeyMsg{Type: keyType})
+	return model.(Model)
+}
+
+func TestHistoryUp_RecalledEntryIsNotJoinedWithPendingLines(t *testing.T) {
+	m := newTestModel()
+	m.deps.History.Append("SELECT 1;")
+
+	// "SELECT *" was typed without a semicolon and waits for continuation lines.
+	m.multilineParts = []string{"SELECT *"}
+	m.multiline = true
+
+	updated := pressKey(m, tea.KeyUp)
+	if updated.ed.Text() != "SELECT 1;" {
+		t.Fatalf("editor after Up = %q, want %q", updated.ed.Text(), "SELECT 1;")
+	}
+	if len(updated.multilineParts) != 0 || updated.multiline {
+		t.Fatalf("recalled entry must replace the pending input, got parts=%v multiline=%v", updated.multilineParts, updated.multiline)
+	}
+
+	// Enter runs the recalled command on its own, not "SELECT *\nSELECT 1;".
+	updated = pressKey(updated, tea.KeyEnter)
+	if entries := updated.deps.History.Entries(); !equalStrings(entries, []string{"SELECT 1;"}) {
+		t.Errorf("history = %q, want [SELECT 1;]", entries)
+	}
+}
+
+func TestHistoryDown_RestoresTypedInput(t *testing.T) {
+	m := newTestModel()
+	m.deps.History.Append("SELECT 1;")
+	m.ed.Insert("SELECT 2")
+
+	updated := pressKey(m, tea.KeyUp)
+	if updated.ed.Text() != "SELECT 1;" {
+		t.Fatalf("editor after Up = %q, want %q", updated.ed.Text(), "SELECT 1;")
+	}
+	updated = pressKey(updated, tea.KeyDown)
+	if updated.ed.Text() != "SELECT 2" {
+		t.Errorf("editor after Down = %q, want the typed input back", updated.ed.Text())
+	}
+	updated = pressKey(updated, tea.KeyDown)
+	if updated.ed.Text() != "SELECT 2" {
+		t.Errorf("editor after Down past the newest entry = %q, want it unchanged", updated.ed.Text())
+	}
+}
+
+func TestHistoryDown_RestoresPendingContinuationLines(t *testing.T) {
+	m := newTestModel()
+	m.deps.History.Append("SELECT 1;")
+	m.multilineParts = []string{"SELECT *"}
+	m.multiline = true
+	m.ed.Insert("FROM users")
+
+	updated := pressKey(pressKey(m, tea.KeyUp), tea.KeyDown)
+	if !equalStrings(updated.multilineParts, []string{"SELECT *"}) || !updated.multiline {
+		t.Errorf("pending lines after Up then Down = %v (multiline=%v), want restored", updated.multilineParts, updated.multiline)
+	}
+	if updated.ed.Text() != "FROM users" {
+		t.Errorf("editor after Up then Down = %q, want %q", updated.ed.Text(), "FROM users")
+	}
+}
+
+func TestHistoryUp_AfterClearingInputStartsAtNewestEntry(t *testing.T) {
+	m := newTestModel()
+	m.deps.History.Append("SELECT 1;")
+	m.deps.History.Append("SELECT 2;")
+
+	updated := pressKey(m, tea.KeyUp)         // shows SELECT 2;
+	updated = pressKey(updated, tea.KeyCtrlC) // clears the input
+	updated = pressKey(updated, tea.KeyUp)
+	if updated.ed.Text() != "SELECT 2;" {
+		t.Errorf("editor after Ctrl+C and Up = %q, want %q", updated.ed.Text(), "SELECT 2;")
+	}
+}
+
+func TestPaste_SeveralStatements_WaitForResultBeforeHistory(t *testing.T) {
+	m := newTestModel()
+	model, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Paste: true, Runes: []rune("SELECT 1;\nSELECT 2;\n")})
+	updated := model.(Model)
+
+	if !updated.executing {
+		t.Fatal("pasted statements should start executing")
+	}
+	// History is written once the statements have run; see
+	// TestHistory_MultiStatementKeepsOnlySuccessfulOnes for that step.
+	if entries := updated.deps.History.Entries(); len(entries) != 0 {
+		t.Errorf("history before the result = %q, want none yet", entries)
+	}
+}
+
+func TestSplitHistoryStatements(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  []string
+	}{
+		{"single multi-line statement", "SELECT *\nFROM t;", []string{"SELECT *\nFROM t;"}},
+		{"format suffix without semicolon", "SELECT 1 \\G", []string{"SELECT 1 \\G"}},
+		{"pasted statements", "SELECT 1;\nSELECT 2;", []string{"SELECT 1;", "SELECT 2;"}},
+		{"suffix on last statement", "SELECT 1;\nSELECT 2 \\G", []string{"SELECT 1;", "SELECT 2 \\G"}},
+		{"comment stays with its statement", "-- first\nSELECT 1;\n-- second\nSELECT 2;", []string{"-- first\nSELECT 1;", "-- second\nSELECT 2;"}},
+		{"semicolons in strings and identifiers", "SELECT 'a;b', \"c;d\", `e;f`;\nSELECT 1;", []string{"SELECT 'a;b', \"c;d\", `e;f`;", "SELECT 1;"}},
+		{"escaped quote in string", "SELECT 'it\\'s;';\nSELECT 1;", []string{"SELECT 'it\\'s;';", "SELECT 1;"}},
+		{"semicolons in comments", "SELECT 1; -- a;b\nSELECT 2 /* ; */;", []string{"SELECT 1;", "-- a;b\nSELECT 2 /* ; */;"}},
+		{"hash comment", "SELECT 1; # a;b\nSELECT 2;", []string{"SELECT 1;", "# a;b\nSELECT 2;"}},
+	}
+	for _, tt := range tests {
+		if got := splitHistoryStatements(tt.input); !equalStrings(got, tt.want) {
+			t.Errorf("%s: splitHistoryStatements(%q) = %q, want %q", tt.name, tt.input, got, tt.want)
+		}
+	}
+}
+
+func equalStrings(got, want []string) bool {
+	if len(got) != len(want) {
+		return false
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// --- history and execution outcome tests ---
+
+func TestHandleEnter_ClearSuffixCancelsInput(t *testing.T) {
+	for _, typed := range []string{"sfsafsadf \\c", "sfsafsadf  \\c", "\\c"} {
+		m := newTestModel()
+		m.multilineParts = []string{"SELECT *"}
+		m.multiline = true
+		m.ed.Insert(typed)
+
+		updated := pressKey(m, tea.KeyEnter)
+		if updated.ed.Text() != "" || len(updated.multilineParts) != 0 || updated.multiline {
+			t.Errorf("%q: input should be cancelled, got text=%q parts=%v", typed, updated.ed.Text(), updated.multilineParts)
+		}
+		if m.deps.History.Len() != 0 {
+			t.Errorf("%q: cancelled input must not be in history", typed)
+		}
+
+		// The statement typed next is not joined to the cancelled input.
+		updated.ed.Insert("SELECT 1;")
+		model, _ := updated.Update(tea.KeyMsg{Type: tea.KeyEnter})
+		updated = model.(Model)
+		if !updated.executing || updated.lastQuery != "SELECT 1" {
+			t.Errorf("%q: next statement should run on its own (executing=%v lastQuery=%q)", typed, updated.executing, updated.lastQuery)
+		}
+	}
+}
+
+func TestHandleEnter_BareClearSuffixKeepsClearingScreen(t *testing.T) {
+	m := newTestModel()
+	m.ed.Insert("\\c")
+	model, _ := m.handleEnter()
+	if len(model.(Model).pendingPrintLines) == 0 {
+		t.Error("a bare \\c with nothing to cancel should still clear the screen")
+	}
+}
+
+func TestHandleEnter_WordEndingInCIsNotCancel(t *testing.T) {
+	m := newTestModel()
+	m.ed.Insert("SELECT abc\\c")
+	updated := pressKey(m, tea.KeyEnter)
+	if !updated.multiline {
+		t.Error("\\c must be a separate word to cancel the input")
+	}
+}
+
+func TestBackslashCommand_DropsPendingContinuationLines(t *testing.T) {
+	m := newTestModel()
+	m.multilineParts = []string{"SELECT *"}
+	m.multiline = true
+	m.ed.Insert("\\l")
+	updated := pressKey(m, tea.KeyEnter)
+	if len(updated.multilineParts) != 0 {
+		t.Errorf("pending lines after a backslash command = %v, want none", updated.multilineParts)
+	}
+}
+
+func TestBackslashCommand_UnknownNotInHistory(t *testing.T) {
+	m := newTestModel()
+	m.ed.Insert("\\nosuchcmd")
+	updated := pressKey(m, tea.KeyEnter)
+	if updated.deps.History.Len() != 0 {
+		t.Errorf("unknown command should not be kept in history, got %q", updated.deps.History.Entries())
+	}
+}
+
+func TestHistory_KeptOnlyForStatementsThatRan(t *testing.T) {
+	m := newTestModel()
+	m.ed.Insert("SELECT 1;")
+	model, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = model.(Model)
+	if m.deps.History.Len() != 0 {
+		t.Fatalf("history must wait for the statement to finish, got %q", m.deps.History.Entries())
+	}
+
+	// A failed statement is not kept.
+	model, _ = m.Update(execResultMsg{input: "SELECT 1", err: errors.New("syntax error")})
+	if model.(Model).deps.History.Len() != 0 {
+		t.Error("a statement that failed must not be kept in history")
+	}
+
+	// A successful one is.
+	model, _ = m.Update(execResultMsg{input: "SELECT 1", result: &executor.QueryResult{}, history: []string{"SELECT 1;"}})
+	if entries := model.(Model).deps.History.Entries(); !equalStrings(entries, []string{"SELECT 1;"}) {
+		t.Errorf("history after a successful statement = %q, want [SELECT 1;]", entries)
+	}
+}
+
+func TestHistory_MultiStatementKeepsOnlySuccessfulOnes(t *testing.T) {
+	m := newTestModel()
+	m.executing = true
+	model, _ := m.Update(execMultiResultMsg{
+		results: []*executor.QueryResult{countResult("1")},
+		err:     errors.New("Unknown column 'x'"),
+		stmts:   []string{"select 1", "select x"},
+		history: []string{"SELECT 1;", "SELECT x;"},
+	})
+	if entries := model.(Model).deps.History.Entries(); !equalStrings(entries, []string{"SELECT 1;"}) {
+		t.Errorf("history = %q, want [SELECT 1;]", entries)
+	}
+}
+
+func TestBackslashCommand_HistoryClear(t *testing.T) {
+	for _, cmd := range []string{"\\history -c", "\\history --clear"} {
+		m := newTestModel()
+		m.deps.History.Append("SELECT 1;")
+		m.deps.History.Append("SELECT 2;")
+
+		m.ed.Insert(cmd)
+		model, _ := m.handleEnter()
+		updated := model.(Model)
+
+		if updated.deps.History.Len() != 0 {
+			t.Errorf("%s: history = %q, want it empty", cmd, updated.deps.History.Entries())
+		}
+		if !containsLine(updated.output, "History cleared (2 entries removed).") {
+			t.Errorf("%s: expected a confirmation, output = %q", cmd, updated.output)
+		}
+		// Up has nothing left to recall.
+		if updated = pressKey(updated, tea.KeyUp); updated.ed.Text() != "" {
+			t.Errorf("%s: Up after clearing = %q, want empty", cmd, updated.ed.Text())
+		}
+	}
+}
+
+func TestBackslashCommand_HistoryPatternStillSearches(t *testing.T) {
+	m := newTestModel()
+	m.deps.History.Append("SELECT 1;")
+	m.ed.Insert("\\history select")
+	model, _ := m.handleEnter()
+	updated := model.(Model)
+	// The search itself is recorded like any other backslash command.
+	if updated.deps.History.Entries()[0] != "SELECT 1;" || !containsLine(updated.output, "SELECT 1;") {
+		t.Errorf("\\history <pattern> should still search, history=%q output=%q", updated.deps.History.Entries(), updated.output)
+	}
+}
+
 // --- handleKey tests ---
 
 func TestHandleKey_CtrlC_WithInput(t *testing.T) {
@@ -1221,7 +1487,7 @@ func TestSubstituteVars(t *testing.T) {
 		{"SELECT * FROM :dbname LIMIT :limit", "SELECT * FROM testdb LIMIT 10"},
 		{"SELECT * FROM :'dbname' LIMIT :limit", "SELECT * FROM 'testdb' LIMIT 10"},
 		{`SELECT * FROM :"dbname"`, `SELECT * FROM "testdb"`},
-		{"SELECT ':not_a_var' AS x", "SELECT ':not_a_var' AS x"},  // inside quotes, no sub
+		{"SELECT ':not_a_var' AS x", "SELECT ':not_a_var' AS x"}, // inside quotes, no sub
 		{"no vars here", "no vars here"},
 		{":missing_var", ":missing_var"}, // unknown var, keep as-is
 	}

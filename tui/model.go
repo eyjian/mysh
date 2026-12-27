@@ -84,6 +84,11 @@ type Model struct {
 	// Connection health state
 	connected bool // true = last health check was successful
 
+	// History navigation state (Up/Down)
+	histBrowsing bool         // true while the input shows a history entry
+	histShown    string       // history entry currently in the editor
+	histDraft    historyDraft // input typed before navigation started
+
 	// History search state (Ctrl+R)
 	historySearch   bool     // true when in incremental history search mode
 	searchQuery     string   // current search query
@@ -240,6 +245,8 @@ type execResultMsg struct {
 	formatOverride output.Format
 	result         *executor.QueryResult
 	err            error
+	// history holds the command history entries to keep when err is nil.
+	history []string
 }
 
 // execMultiResultMsg is sent when multiple async SQL statements complete.
@@ -254,6 +261,9 @@ type execMultiResultMsg struct {
 	// echoStmts makes each statement echo before its result, as if typed in
 	// one by one (used by \for loops, whose statements are generated).
 	echoStmts bool
+	// history holds the command history entries of the statements, one per
+	// entry; they are kept for the statements that ran without error.
+	history []string
 }
 
 // editFinishedMsg is sent when the external editor (\edit) has exited.
@@ -317,6 +327,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.executing = false
 		m.execStart = time.Time{}
 		m.spinnerFrame = 0
+		if msg.err == nil {
+			m.recordHistory(msg.history, len(msg.history))
+		}
 		cmd = m.displayQueryResult(msg.result, msg.err, msg.formatOverride)
 
 	case editFinishedMsg:
@@ -328,6 +341,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.executing = false
 		m.execStart = time.Time{}
 		m.spinnerFrame = 0
+		// Only the statements that ran without error are kept in history.
+		m.recordHistory(msg.history, len(msg.results))
 		if msg.err != nil && !msg.echoStmts {
 			m.addOutput(fmt.Sprintf("%s", msg.err))
 			if msg.stopped {
@@ -514,10 +529,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		// History navigation
-		entry := m.deps.History.Prev()
-		if entry != "" {
-			m.ed.SetText(entry)
-		}
+		m.historyPrev()
 		return m, nil
 
 	case tea.KeyDown:
@@ -528,12 +540,7 @@ func (m Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		// History navigation
-		entry := m.deps.History.Next()
-		if entry != "" {
-			m.ed.SetText(entry)
-		} else {
-			m.ed.Clear()
-		}
+		m.historyNext()
 		return m, nil
 
 	case tea.KeyLeft:
@@ -747,6 +754,78 @@ func (m Model) handleCtrlRune(r rune) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// historyDraft is the input that was being typed when history navigation began.
+type historyDraft struct {
+	text      string   // content of the input line
+	parts     []string // continuation lines typed before the input line
+	multiline bool     // whether the continuation prompt was showing
+}
+
+// historyPrev shows the previous (older) history entry.
+func (m *Model) historyPrev() {
+	if m.deps.History == nil || m.deps.History.Len() == 0 {
+		return
+	}
+	// The navigation continues only while the editor still shows the entry it
+	// put there. Otherwise the entry was edited, executed or cleared, and a
+	// new navigation starts from the most recent entry, keeping what was
+	// typed as the draft to restore later.
+	if !m.histBrowsing || m.ed.Text() != m.histShown {
+		m.histDraft = m.captureDraft()
+		m.deps.History.ResetNav()
+	}
+	m.histBrowsing = true
+	m.showHistoryEntry(m.deps.History.Prev())
+}
+
+// historyNext shows the next (newer) history entry, or restores the draft
+// once the newest entry has been passed. It only acts while the editor still
+// shows the entry navigation put there: an edited or cleared input line is
+// left alone.
+func (m *Model) historyNext() {
+	if !m.histBrowsing || m.deps.History == nil || m.ed.Text() != m.histShown {
+		return
+	}
+	if entry := m.deps.History.Next(); entry != "" {
+		m.showHistoryEntry(entry)
+		return
+	}
+	m.ed.SetText(m.histDraft.text)
+	m.multilineParts = m.histDraft.parts
+	m.multiline = m.histDraft.multiline
+	m.showComp = false
+	m.endHistoryNav()
+}
+
+// showHistoryEntry puts a history entry into the editor.
+func (m *Model) showHistoryEntry(entry string) {
+	m.applyHistoryEntry(entry)
+	m.histShown = entry
+}
+
+// applyHistoryEntry puts a history entry into the editor as the whole input.
+// An entry is always a complete command, so continuation lines typed before
+// are dropped rather than joined with it on Enter (the "-> SELECT 1;" prompt
+// followed by Up must not run "SELECT 1\nFROM t;\n<history entry>").
+func (m *Model) applyHistoryEntry(entry string) {
+	m.ed.SetText(entry)
+	m.multilineParts = nil
+	m.multiline = false
+	m.showComp = false
+}
+
+// endHistoryNav leaves history navigation, forgetting the draft.
+func (m *Model) endHistoryNav() {
+	m.histBrowsing = false
+	m.histShown = ""
+	m.histDraft = historyDraft{}
+}
+
+// captureDraft returns the input as currently typed.
+func (m Model) captureDraft() historyDraft {
+	return historyDraft{text: m.ed.Text(), parts: m.multilineParts, multiline: m.multiline}
+}
+
 // startHistorySearch enters the Ctrl+R incremental history search mode.
 func (m Model) startHistorySearch() (tea.Model, tea.Cmd) {
 	m.historySearch = true
@@ -759,7 +838,8 @@ func (m Model) startHistorySearch() (tea.Model, tea.Cmd) {
 // exitHistorySearch exits the history search mode, optionally accepting the match.
 func (m *Model) exitHistorySearch(accept bool) {
 	if accept && len(m.searchResults) > 0 && m.searchResultIdx < len(m.searchResults) {
-		m.ed.SetText(m.searchResults[m.searchResultIdx])
+		m.applyHistoryEntry(m.searchResults[m.searchResultIdx])
+		m.endHistoryNav()
 	}
 	m.historySearch = false
 	m.searchQuery = ""
@@ -853,6 +933,62 @@ func (m *Model) splitStatementsWithFormats(sql string) ([]string, []output.Forma
 		perFmt = append(perFmt, fmt)
 	}
 	return stmts, perFmt
+}
+
+// splitHistoryStatements splits input into its top-level statements, keeping
+// the original text of each one (comments, line breaks, format suffixes and
+// the terminating semicolon included). Semicolons inside string literals,
+// quoted identifiers and comments are not separators. Input made of a single
+// statement is returned as-is.
+func splitHistoryStatements(input string) []string {
+	var (
+		stmts   []string
+		start   int
+		quote   byte // string or identifier being quoted: ', " or `
+		comment byte // 0 outside comments; '-' line comment, '#' hash comment, '*' block comment
+	)
+	for i := 0; i < len(input); i++ {
+		c := input[i]
+		switch {
+		case comment == '-' || comment == '#':
+			if c == '\n' {
+				comment = 0
+			}
+		case comment == '*':
+			if c == '*' && i+1 < len(input) && input[i+1] == '/' {
+				comment = 0
+				i++
+			}
+		case quote != 0:
+			if c == '\\' && quote != '`' {
+				i++ // escaped character
+			} else if c == quote {
+				quote = 0
+			}
+		default:
+			switch {
+			case c == '\'' || c == '"' || c == '`':
+				quote = c
+			case c == '#':
+				comment = '#'
+			case c == '-' && i+1 < len(input) && input[i+1] == '-':
+				comment = '-'
+				i++
+			case c == '/' && i+1 < len(input) && input[i+1] == '*':
+				comment = '*'
+				i++
+			case c == ';':
+				if stmt := strings.TrimSpace(input[start : i+1]); stmt != "" {
+					stmts = append(stmts, stmt)
+				}
+				start = i + 1
+			}
+		}
+	}
+	if rest := strings.TrimSpace(input[start:]); rest != "" {
+		stmts = append(stmts, rest)
+	}
+	return stmts
 }
 
 // formatSuffixString returns the display suffix for a format override.
@@ -969,8 +1105,17 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 		}
 	}
 
-	// Check for backslash commands
+	// A line ending with "\c" cancels the input being typed: the line and any
+	// continuation lines typed before are dropped and never reach history.
+	// A bare "\c" with nothing to cancel still clears the screen.
 	trimmed := strings.TrimSpace(input)
+	if isCancelLine(trimmed) && (len(trimmed) > len("\\c") || len(m.multilineParts) > 0) {
+		m.echoCommand(m.highlightDisplayEntry(trimmed))
+		m.cancelInput()
+		return m, nil
+	}
+
+	// Check for backslash commands
 	if strings.HasPrefix(trimmed, "\\") {
 		return m.handleBackslashCommand(trimmed)
 	}
@@ -1056,6 +1201,34 @@ func (m Model) handleEnter() (tea.Model, tea.Cmd) {
 	return m.executeInput(fullInput, formatOverride)
 }
 
+// recordHistory adds the first n of the given entries to command history.
+func (m *Model) recordHistory(entries []string, n int) {
+	if n > len(entries) {
+		n = len(entries)
+	}
+	for _, entry := range entries[:n] {
+		m.deps.History.Append(entry)
+	}
+}
+
+// isCancelLine reports whether line ends with the "\c" cancel command.
+func isCancelLine(line string) bool {
+	if !strings.HasSuffix(line, "\\c") {
+		return false
+	}
+	rest := line[:len(line)-len("\\c")]
+	return strings.TrimRight(rest, " \t") == "" || strings.HasSuffix(rest, " ") || strings.HasSuffix(rest, "\t")
+}
+
+// cancelInput discards the input line and any continuation lines typed before it.
+func (m *Model) cancelInput() {
+	m.ed.Clear()
+	m.multilineParts = nil
+	m.multiline = false
+	m.showComp = false
+	m.endHistoryNav()
+}
+
 // handleBackslashCommand processes built-in backslash commands.
 func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 	// Echo the command to output area before clearing input
@@ -1065,6 +1238,10 @@ func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 	inputBuffer := m.ed.Text()
 	m.ed.Clear()
 	m.multiline = false
+	// A command typed while continuation lines are pending discards them, so
+	// they are not joined to the statement typed next. \for still gets them.
+	pendingParts := m.multilineParts
+	m.multilineParts = nil
 
 	// Save to history so Up/Down can recall backslash commands
 	// (done after command processing to avoid current command appearing in \history)
@@ -1159,6 +1336,17 @@ func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 		}
 
 	case "\\history":
+		// "\history -c" (or "--clear") empties the command history.
+		if len(parts) >= 2 && (parts[1] == "-c" || parts[1] == "--clear") {
+			n := m.deps.History.Len()
+			m.deps.History.Clear()
+			m.endHistoryNav()
+			m.searchResults = nil
+			m.searchResultIdx = 0
+			m.addOutput(fmt.Sprintf("History cleared (%d entries removed).", n))
+			// The clear command itself is not kept.
+			return m, nil
+		}
 		pattern := ""
 		if len(parts) >= 2 {
 			pattern = parts[1]
@@ -1347,6 +1535,9 @@ func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 		return m.handleEdit()
 
 	case "\\for":
+		// \for alone cancels the block being entered and a nested \for keeps
+		// it, so the block's lines are handed back to it.
+		m.multilineParts = pendingParts
 		return m.handleForCommand(cmd)
 
 	case "\\pipe", "\\|":
@@ -1608,6 +1799,8 @@ func (m Model) handleBackslashCommand(cmd string) (tea.Model, tea.Cmd) {
 
 	default:
 		m.addOutput(fmt.Sprintf("Unknown command: %s. Type \\help for available commands.", command))
+		// An unknown command did nothing, so it is not kept in history.
+		return m, nil
 	}
 
 	// Save to history so Up/Down can recall backslash commands
@@ -1716,9 +1909,11 @@ func (m Model) executeInput(input string, formatOverride output.Format) (tea.Mod
 		return m, nil
 	}
 
-	// Save to history (use original input to preserve semicolon and format suffix)
-	historyEntry := strings.TrimSpace(originalInput)
-	m.deps.History.Append(historyEntry)
+	// History entries to keep once the input has run successfully, one per
+	// statement (use original input to preserve semicolon and format suffix).
+	// An input holding several statements, e.g. pasted at once, is stored one
+	// entry per statement so that each of them can be recalled and run alone.
+	history := splitHistoryStatements(strings.TrimSpace(originalInput))
 
 	// Echo the input line to output area (like mysql CLI), with syntax highlighting
 	displayEntry := strings.TrimSpace(originalInput)
@@ -1735,14 +1930,16 @@ func (m Model) executeInput(input string, formatOverride output.Format) (tea.Mod
 	}
 
 	// Normalize table name casing in SQL before execution
-	return m.runSQL(m.normalizeTableNames(substituted+";"), input, formatOverride, false)
+	return m.runSQL(m.normalizeTableNames(substituted+";"), input, formatOverride, false, history)
 }
 
 // runSQL asynchronously executes execSQL, which holds one or more semicolon-separated
 // statements. input is the raw statement text (without trailing semicolon), kept as
 // the last query and inspected for transaction control. With echoEach, every
-// statement is echoed above its result.
-func (m Model) runSQL(execSQL, input string, formatOverride output.Format, echoEach bool) (tea.Model, tea.Cmd) {
+// statement is echoed above its result. history holds the entries to add to
+// command history, one per statement, kept for the statements that ran
+// without error.
+func (m Model) runSQL(execSQL, input string, formatOverride output.Format, echoEach bool, history []string) (tea.Model, tea.Cmd) {
 	// AUTOCOMMIT off: automatically begin a transaction before each statement
 	// (unless already in a transaction or the statement itself is BEGIN/COMMIT/ROLLBACK)
 	if !m.autoCommit && m.deps.Executor != nil && !m.deps.Executor.InTransaction() {
@@ -1786,12 +1983,12 @@ func (m Model) runSQL(execSQL, input string, formatOverride output.Format, echoE
 					if err != nil {
 						return execMultiResultMsg{
 							results: results, err: err, stmts: stmts[:i+1], perFormat: perFmt[:i+1],
-							stopped: onErrorStop, echoStmts: echoEach,
+							stopped: onErrorStop, echoStmts: echoEach, history: history,
 						}
 					}
 					results = append(results, result)
 				}
-				return execMultiResultMsg{results: results, stmts: stmts, perFormat: perFmt, echoStmts: echoEach}
+				return execMultiResultMsg{results: results, stmts: stmts, perFormat: perFmt, echoStmts: echoEach, history: history}
 			},
 			tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
 				return execTickMsg(t)
@@ -1803,7 +2000,7 @@ func (m Model) runSQL(execSQL, input string, formatOverride output.Format, echoE
 	return m, tea.Batch(
 		func() tea.Msg {
 			result, err := m.deps.Executor.Execute(context.Background(), execSQL)
-			return execResultMsg{input, formatOverride, result, err}
+			return execResultMsg{input, formatOverride, result, err, history}
 		},
 		tea.Tick(100*time.Millisecond, func(t time.Time) tea.Msg {
 			return execTickMsg(t)
@@ -4295,7 +4492,7 @@ func helpText() string {
 Backslash commands:
   \alias [name sql] Show/set command aliases
   \cd [dir]         Change/show working directory (for \source, \sys)
-  \clear, \c        Clear screen output
+  \clear, \c        Clear screen output (after input: cancel the input)
   \connect <dsn>    Connect to a database (user@host:port/db or just db)
   \conninfo         Show detailed connection info
   \copy <what>      Copy to clipboard (result|query|sql)
@@ -4325,7 +4522,7 @@ Backslash commands:
   \get <name>       Show session variable value
   \gx               Execute last query with vertical output
   \help, \h, \?    Show this help message
-  \history [pat]    Search/show command history
+  \history [pat]    Search/show command history (\history -c clears it)
   \l, \list, \databases  List all databases
   \mouse            Toggle mouse mode (scroll wheel vs text selection)
   \pipe, \| <cmd>   Pipe last query result to a system command

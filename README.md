@@ -526,7 +526,7 @@ Theme values use [lipgloss](https://github.com/charmbracelet/lipgloss) style syn
 | `\get <name>` | Show session variable value |
 | `\gx` | Execute last query with vertical output |
 | `\help`, `\h`, `\?` | Show help |
-| `\history [pattern]` | Search/show command history |
+| `\history [pattern]` | Search/show command history; `\history -c` clears it |
 | `\l`, `\list`, `\databases` | List all databases |
 | `\mouse` | Toggle mouse mode |
 | `\pipe`, `\| <cmd>` | Pipe last query result to a system command |

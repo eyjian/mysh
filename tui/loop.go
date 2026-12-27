@@ -186,12 +186,12 @@ func (m Model) runLoop(header, body, original string) (tea.Model, tea.Cmd) {
 		delete(m.sessionVars, spec.varName)
 	}
 
-	m.deps.History.Append(strings.TrimSpace(original))
+	// The loop is kept in history only if it runs without error.
 	if (m.echoMode == echoQueries || m.echoMode == echoAll) && expanded != body {
 		m.addOutput(fmt.Sprintf("  Substituted: %s", expanded))
 	}
 
-	return m.runSQL(m.normalizeTableNames(expanded+";"), expanded, output.FormatTable, true)
+	return m.runSQL(m.normalizeTableNames(expanded+";"), expanded, output.FormatTable, true, []string{strings.TrimSpace(original)})
 }
 
 // echoStatement prints a statement above its result, in the same form as a

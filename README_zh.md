@@ -474,7 +474,7 @@ sessions:
 | `\get <name>` | 查看会话变量值 |
 | `\gx` | 以垂直格式执行上次查询 |
 | `\help`, `\h`, `\?` | 显示帮助 |
-| `\history [pattern]` | 搜索/查看命令历史 |
+| `\history [pattern]` | 搜索/查看命令历史，`\history -c` 清空历史 |
 | `\l`, `\list`, `\databases` | 列出所有数据库 |
 | `\mouse` | 切换鼠标模式 |
 | `\pipe`, `\| <cmd>` | 将查询结果管道到系统命令 |
