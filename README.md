@@ -92,6 +92,9 @@ mysh --driver postgres -h 127.0.0.1 -P 5432 -u postgres -p mydb
 # Or use a DSN string
 mysh root:password@tcp(127.0.0.1:3306)/mydb           # MySQL
 mysh postgres://postgres:password@127.0.0.1:5432/mydb  # PostgreSQL
+
+# Save connection defaults so that a bare `mysh` works
+mysh init   # creates ~/.mysh.yaml from a commented template
 ```
 
 ### Command Line Flags
@@ -427,7 +430,7 @@ connection:
 
 ## Configuration
 
-Configuration file: `~/.mysh.yaml`
+Configuration file: `~/.mysh.yaml`. Create it with `mysh init` (a commented template; an existing file is never overwritten).
 
 ```yaml
 # Connection defaults

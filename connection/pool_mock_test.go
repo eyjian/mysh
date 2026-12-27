@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/go-sql-driver/mysql"
 
 	"github.com/eyjian/mysh/config"
 )
@@ -348,6 +350,102 @@ func TestPool_UseDB_PostgresLegacy(t *testing.T) {
 	}
 	mock.ExpectClose()
 	pool.Close()
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("unfulfilled expectations: %v", err)
+	}
+}
+
+// --- Initial connection retries ---
+
+// skipRetrySleep removes the backoff between attempts for the duration of a test.
+func skipRetrySleep(t *testing.T) {
+	t.Helper()
+	orig := retrySleep
+	retrySleep = func(time.Duration) {}
+	t.Cleanup(func() { retrySleep = orig })
+}
+
+func TestPingWithRetry_RefusedIsNotRetried(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectPing().WillReturnError(errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"))
+
+	lastErr, attempts := pingWithRetry(db, 3)
+	if lastErr == nil {
+		t.Fatal("expected an error")
+	}
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 for a refused port", attempts)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("a refused port must not be pinged again: %v", err)
+	}
+}
+
+func TestPingWithRetry_AuthErrorIsNotRetried(t *testing.T) {
+	db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectPing().WillReturnError(&mysql.MySQLError{Number: 1045, Message: "Access denied"})
+
+	_, attempts := pingWithRetry(db, 3)
+	if attempts != 1 {
+		t.Errorf("attempts = %d, want 1 for rejected credentials", attempts)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("rejected credentials must not be retried: %v", err)
+	}
+}
+
+func TestPingWithRetry_TimeoutIsRetried(t *testing.T) {
+	skipRetrySleep(t)
+	db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for i := 0; i < 3; i++ {
+		mock.ExpectPing().WillReturnError(context.DeadlineExceeded)
+	}
+
+	lastErr, attempts := pingWithRetry(db, 3)
+	if lastErr == nil {
+		t.Fatal("expected an error")
+	}
+	if attempts != 3 {
+		t.Errorf("attempts = %d, want 3 for a timeout", attempts)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Errorf("expected three ping attempts: %v", err)
+	}
+}
+
+func TestPingWithRetry_SucceedsAfterTransientFailure(t *testing.T) {
+	skipRetrySleep(t)
+	db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	mock.ExpectPing().WillReturnError(context.DeadlineExceeded)
+	mock.ExpectPing()
+
+	lastErr, attempts := pingWithRetry(db, 3)
+	if lastErr != nil {
+		t.Fatalf("unexpected error: %v", lastErr)
+	}
+	if attempts != 2 {
+		t.Errorf("attempts = %d, want 2", attempts)
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Errorf("unfulfilled expectations: %v", err)
 	}

@@ -88,6 +88,9 @@ mysh --driver postgres -h 127.0.0.1 -P 5432 -u postgres -p mydb
 # 或使用 DSN 字符串
 mysh root:password@tcp(127.0.0.1:3306)/mydb           # MySQL
 mysh postgres://postgres:password@127.0.0.1:5432/mydb  # PostgreSQL
+
+# 保存连接默认值，之后直接运行 `mysh` 即可
+mysh init   # 根据注释模板生成 ~/.mysh.yaml
 ```
 
 ### 命令行参数
@@ -384,7 +387,7 @@ mysh> \session del staging         -- 删除会话
 
 ## 配置
 
-配置文件：`~/.mysh.yaml`
+配置文件：`~/.mysh.yaml`。可运行 `mysh init` 生成带注释的模板（不会覆盖已有文件）。
 
 ```yaml
 # 连接默认值

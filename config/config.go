@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,9 @@ type Config struct {
 
 	// Internal: path to config file (for Save)
 	configPath string `mapstructure:"-"`
+
+	// Internal: whether a config file was found and loaded
+	configFileFound bool `mapstructure:"-"`
 }
 
 // ConnectionConfig holds database connection parameters.
@@ -244,6 +248,13 @@ func Load() (*Config, error) {
 	home, err := os.UserHomeDir()
 	if err == nil {
 		v.AddConfigPath(home)
+
+		// The documented location is ~/.mysh.yaml. Viper's name-based search
+		// ignores dotfiles, so prefer that file explicitly when it exists.
+		dotFile := filepath.Join(home, ".mysh.yaml")
+		if _, statErr := os.Stat(dotFile); statErr == nil {
+			v.SetConfigFile(dotFile)
+		}
 	}
 	v.AddConfigPath("/etc/mysh")
 
@@ -286,7 +297,8 @@ func Load() (*Config, error) {
 	cfg.History.File = expandHome(cfg.History.File)
 
 	// Record config file path for Save
-	if v.ConfigFileUsed() != "" {
+	cfg.configFileFound = v.ConfigFileUsed() != ""
+	if cfg.configFileFound {
 		cfg.configPath = v.ConfigFileUsed()
 	} else {
 		home, _ := os.UserHomeDir()
@@ -296,6 +308,81 @@ func Load() (*Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// ConfigPath returns the path of the config file: the file that was loaded,
+// or ~/.mysh.yaml when none exists.
+func (c *Config) ConfigPath() string {
+	return c.configPath
+}
+
+// HasConfigFile reports whether a config file was found and loaded.
+func (c *Config) HasConfigFile() bool {
+	return c.configFileFound
+}
+
+// configTemplate is a commented starter configuration. Every line is
+// commented out so the file is valid for the YAML parser while leaving mysh's
+// defaults in effect until the user fills in what they need.
+const configTemplate = `# mysh configuration file.
+# Remove the leading "# " from the lines you need and edit the values.
+# Every setting is optional; mysh falls back to its built-in defaults.
+
+# Connection defaults (can be overridden per run: mysh -h <host> -P <port> -u <user> -p)
+#connection:
+#  driver: mysql          # mysql (default) or postgres
+#  host: 127.0.0.1
+#  port: 3306
+#  user: root
+#  password: secret
+#  database: mydb
+
+# Safety
+#safety:
+#  safe_updates: false    # block UPDATE/DELETE without WHERE or LIMIT
+#  slow_threshold: 0      # slow query warning threshold in seconds (0 = off)
+
+# UI
+#ui:
+#  prompt: "mysh> "
+#  page_size: 0           # rows per page (0 = no pagination)
+
+# History
+#history:
+#  file: ~/.mysh_history
+#  max_entries: 10000
+
+# Auto-completion
+#completion:
+#  min_chars: 2
+#  max_suggestions: 15
+
+# Saved sessions (switch with \session <name>)
+#sessions:
+#  local:
+#    driver: mysql
+#    host: 127.0.0.1
+#    port: 3306
+#    user: root
+#    database: mydb
+`
+
+// InitFile writes the commented config template to path. It refuses to
+// overwrite an existing file.
+func InitFile(path string) error {
+	if path == "" {
+		return fmt.Errorf("cannot determine config file path")
+	}
+	if _, err := os.Stat(path); err == nil {
+		return fmt.Errorf("%s already exists", path)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to check %s: %w", path, err)
+	}
+
+	if err := os.WriteFile(path, []byte(configTemplate), 0600); err != nil {
+		return fmt.Errorf("failed to write config file: %w", err)
+	}
+	return nil
 }
 
 // LoadFromArgs overrides config with command-line arguments.
@@ -376,7 +463,7 @@ func Save(cfg *Config) error {
 }
 
 const (
-	favoritesFile     = ".mysh_favorites.yaml"
+	favoritesFile      = ".mysh_favorites.yaml"
 	maxFavoriteEntries = 1000
 )
 

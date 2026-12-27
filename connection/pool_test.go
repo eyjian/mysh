@@ -1,9 +1,16 @@
 package connection
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"net"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
+	"github.com/lib/pq"
 
 	"github.com/eyjian/mysh/config"
 )
@@ -148,6 +155,91 @@ func TestIsConnectionError_ConnectionRefused(t *testing.T) {
 	err := fmt.Errorf("connect: connection refused")
 	if !IsConnectionError(err) {
 		t.Error("IsConnectionError should detect 'connection refused'")
+	}
+}
+
+// --- Connection error diagnosis ---
+
+func TestClassifyConnectError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want ConnectErrorKind
+	}{
+		{"refused", errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"), ConnectErrorUnreachable},
+		{"unknown host", errors.New("dial tcp: lookup db.invalid: no such host"), ConnectErrorUnreachable},
+		{"mysql access denied", &mysql.MySQLError{Number: 1045, Message: "Access denied for user 'root'@'localhost'"}, ConnectErrorAuth},
+		{"mysql access denied to db", &mysql.MySQLError{Number: 1044}, ConnectErrorAuth},
+		{"mysql unknown database", &mysql.MySQLError{Number: 1049, Message: "Unknown database 'nodb'"}, ConnectErrorUnknownDatabase},
+		{"mysql cannot connect", &mysql.MySQLError{Number: 2003}, ConnectErrorUnreachable},
+		{"mysql too many connections", &mysql.MySQLError{Number: 1040}, ConnectErrorOther},
+		{"postgres bad password", &pq.Error{Code: "28P01", Message: "password authentication failed for user \"postgres\""}, ConnectErrorAuth},
+		{"postgres unknown database", &pq.Error{Code: "3D000", Message: "database \"nodb\" does not exist"}, ConnectErrorUnknownDatabase},
+		{"context deadline", fmt.Errorf("ping context: %w", context.DeadlineExceeded), ConnectErrorTimeout},
+		{"i/o timeout", &net.OpError{Op: "dial", Err: errTimeout{}}, ConnectErrorTimeout},
+		{"other", errors.New("tls: handshake failure"), ConnectErrorOther},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := classifyConnectError(tc.err); got != tc.want {
+				t.Errorf("classifyConnectError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// errTimeout is a net.Error-like error that reports a timeout.
+type errTimeout struct{}
+
+func (errTimeout) Error() string   { return "i/o timeout" }
+func (errTimeout) Timeout() bool   { return true }
+func (errTimeout) Temporary() bool { return true }
+
+func TestConnectError_Message(t *testing.T) {
+	cfg := &config.ConnectionConfig{Host: "127.0.0.1", Port: 3306}
+	err := newConnectError(cfg, errors.New("dial tcp 127.0.0.1:3306: connect: connection refused"), 1)
+	msg := err.Error()
+	for _, want := range []string{"cannot connect to MySQL at 127.0.0.1:3306", "connection refused", "Nothing is listening"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message %q should contain %q", msg, want)
+		}
+	}
+	if strings.Contains(msg, "tried") {
+		t.Errorf("message %q should not mention attempts when tried once", msg)
+	}
+	if !errors.Is(err, err.Err) {
+		t.Error("ConnectError must unwrap to the driver error")
+	}
+
+	pgCfg := &config.ConnectionConfig{Driver: "postgres", Host: "localhost", Port: 5432}
+	err = newConnectError(pgCfg, context.DeadlineExceeded, 3)
+	msg = err.Error()
+	for _, want := range []string{"cannot connect to PostgreSQL at localhost:5432 (tried 3 times)", "did not respond in time"} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("message %q should contain %q", msg, want)
+		}
+	}
+}
+
+func TestConnectError_KindHints(t *testing.T) {
+	refused := errors.New("dial tcp 127.0.0.1:3306: connect: connection refused")
+	dnsFailure := errors.New("dial tcp: lookup db.invalid: no such host")
+	cases := []struct {
+		kind ConnectErrorKind
+		err  error
+		want string
+	}{
+		{ConnectErrorAuth, refused, "user name and password"},
+		{ConnectErrorUnknownDatabase, refused, "database name"},
+		{ConnectErrorTimeout, refused, "did not respond in time"},
+		{ConnectErrorUnreachable, refused, "Nothing is listening"},
+		{ConnectErrorUnreachable, dnsFailure, `"db.invalid" could not be reached`},
+	}
+	for _, tc := range cases {
+		err := &ConnectError{Kind: tc.kind, Driver: "MySQL", Host: "db.invalid", Addr: "db.invalid:1", Err: tc.err}
+		if !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("kind %v: message %q should contain %q", tc.kind, err.Error(), tc.want)
+		}
 	}
 }
 

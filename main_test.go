@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -180,6 +181,61 @@ func TestPrintUsage(t *testing.T) {
 	help := `mysh - MySQL CLI with syntax highlighting and auto-completion`
 	if !strings.Contains(help, "mysh") {
 		t.Error("help text should contain 'mysh'")
+	}
+}
+
+func TestUsageText(t *testing.T) {
+	// The first-run failure path prints the usage, so it must show how to
+	// pass connection settings and how to create the config file.
+	for _, want := range []string{"-h, --host", "-P, --port", "-u, --user", "-p, --password", "mysh init"} {
+		if !strings.Contains(usageText(), want) {
+			t.Errorf("usage text should contain %q", want)
+		}
+	}
+}
+
+func TestUsingDefaultConnection(t *testing.T) {
+	resetFlags()
+	if !usingDefaultConnection() {
+		t.Error("no options given should count as default connection")
+	}
+
+	sets := map[string]func(){
+		"driver":     func() { flagDriver = "postgres" },
+		"host":       func() { flagHost = "db.example.com" },
+		"port":       func() { flagPort = 3307 },
+		"user":       func() { flagUser = "admin" },
+		"password":   func() { flagPassword = "secret" },
+		"database":   func() { flagDatabase = "mydb" },
+		"ssh tunnel": func() { flagSSHHost = "jump.example.com" },
+	}
+	for name, set := range sets {
+		resetFlags()
+		set()
+		if usingDefaultConnection() {
+			t.Errorf("giving the %s should not count as default connection", name)
+		}
+	}
+	resetFlags()
+}
+
+func TestDisplayPath(t *testing.T) {
+	home := os.Getenv("HOME")
+	if home == "" {
+		t.Skip("HOME is not set")
+	}
+	if got := displayPath(filepath.Join(home, ".mysh.yaml")); got != "~/.mysh.yaml" {
+		t.Errorf("displayPath(~/.mysh.yaml) = %q, want %q", got, "~/.mysh.yaml")
+	}
+	if got := displayPath(filepath.Join(home, "other", "mysh.yaml")); got != "~/other/mysh.yaml" {
+		t.Errorf("displayPath(~/other/mysh.yaml) = %q, want %q", got, "~/other/mysh.yaml")
+	}
+	const outside = "/etc/mysh/mysh.yaml"
+	if got := displayPath(outside); got != outside {
+		t.Errorf("displayPath(%s) = %q, want unchanged", outside, got)
+	}
+	if got := displayPath(""); got != "" {
+		t.Errorf("displayPath(\"\") = %q, want empty", got)
 	}
 }
 

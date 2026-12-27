@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -55,6 +57,11 @@ var (
 )
 
 func main() {
+	// Subcommand: write a commented config template and exit.
+	if len(os.Args) > 1 && os.Args[1] == "init" {
+		os.Exit(runInit())
+	}
+
 	// Parse command-line arguments (simple flag parsing, no external dependency)
 	if err := parseArgs(); err != nil {
 		os.Exit(1)
@@ -140,15 +147,23 @@ func main() {
 	if cfg.Connection.Driver == "postgres" || cfg.Connection.Driver == "pg" {
 		driverLabel = "PostgreSQL"
 	}
-	fmt.Fprintf(os.Stderr, "Connecting to %s (%s) %s@%s:%d", driverLabel, cfg.Connection.Driver, cfg.Connection.User, cfg.Connection.Host, cfg.Connection.Port)
+	fmt.Fprintf(os.Stderr, "Connecting to %s %s@%s:%d", driverLabel, cfg.Connection.User, cfg.Connection.Host, cfg.Connection.Port)
 	if cfg.Connection.Database != "" {
 		fmt.Fprintf(os.Stderr, "/%s", cfg.Connection.Database)
+	}
+	if usingDefaultConnection() && !cfg.HasConfigFile() {
+		fmt.Fprintf(os.Stderr, " (built-in defaults: no connection options given and %s not found)", displayPath(cfg.ConfigPath()))
 	}
 	fmt.Fprintf(os.Stderr, " ... ")
 
 	pool, err := connection.New(&cfg.Connection)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "FAILED\nError: %s\n", err)
+		if usingDefaultConnection() && !cfg.HasConfigFile() {
+			printFirstRunHelp(cfg.ConfigPath())
+		} else {
+			printConnectHints(cfg.ConfigPath(), cfg.HasConfigFile(), err)
+		}
 		os.Exit(1)
 	}
 	fmt.Fprintf(os.Stderr, "OK\n")
@@ -662,15 +677,94 @@ func parsePGURL(url string) error {
 	return nil
 }
 
+// runInit writes a commented config template to the config file path.
+// It returns the process exit code.
+func runInit() int {
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error loading config: %s\n", err)
+		return 1
+	}
+	path := cfg.ConfigPath()
+	if err := config.InitFile(path); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", err)
+		return 1
+	}
+	fmt.Printf("Created %s.\nEdit the connection settings, then run `mysh` to connect.\n", displayPath(path))
+	return 0
+}
+
+// usingDefaultConnection reports whether the user gave no connection options
+// on the command line, so the configured (or built-in) defaults are in use.
+func usingDefaultConnection() bool {
+	return flagDriver == "" && flagHost == "" && flagPort == 0 && flagUser == "" &&
+		flagPassword == "" && flagDatabase == "" && flagSSHHost == ""
+}
+
+// printFirstRunHelp explains the failure to a user who gave no connection
+// options and has no config file yet, and shows the full usage so they can
+// see how to pass the server address and credentials.
+func printFirstRunHelp(configPath string) {
+	fmt.Fprintf(os.Stderr, "\nNo connection options were given and %s was not found, so the built-in defaults were tried.\n", displayPath(configPath))
+	fmt.Fprintf(os.Stderr, "Pass the connection options shown below, or run `mysh init` to create %s.\n\n", displayPath(configPath))
+	fmt.Fprint(os.Stderr, usageText())
+}
+
+// printConnectHints suggests what to do next after a failed connection for a
+// user who has already supplied connection settings somewhere.
+func printConnectHints(configPath string, hasConfig bool, err error) {
+	connect := "mysh -h <host> -P <port> -u <user> -p"
+	var connErr *connection.ConnectError
+	if errors.As(err, &connErr) {
+		switch connErr.Kind {
+		case connection.ConnectErrorAuth:
+			connect = "mysh -u <user> -p"
+		case connection.ConnectErrorUnknownDatabase:
+			connect = "mysh -D <database>"
+		}
+	}
+
+	type hint struct{ command, text string }
+	hints := []hint{{connect, "connect with different settings"}}
+	if !hasConfig {
+		hints = append(hints, hint{"mysh init", "create " + displayPath(configPath) + " from a template"})
+	}
+	hints = append(hints, hint{"mysh --help", "show all options"})
+
+	fmt.Fprintln(os.Stderr, "\nTry:")
+	for _, h := range hints {
+		fmt.Fprintf(os.Stderr, "  %-40s %s\n", h.command, h.text)
+	}
+	fmt.Fprintf(os.Stderr, "Config file: %s\n", displayPath(configPath))
+}
+
+// displayPath shortens a path under the home directory to ~/... for display.
+func displayPath(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || path == "" {
+		return path
+	}
+	if rel, err := filepath.Rel(home, path); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+		return "~/" + rel
+	}
+	return path
+}
+
 // printUsage displays CLI usage information.
 func printUsage() {
-	fmt.Println(`mysh - Database CLI with syntax highlighting and auto-completion
+	fmt.Println(usageText())
+}
+
+// usageText returns the CLI usage information.
+func usageText() string {
+	return `mysh - Database CLI with syntax highlighting and auto-completion
 
 Supports MySQL and PostgreSQL.
 
 Usage:
   mysh [options] [database]
   mysh [options] -e "SQL_STATEMENT"
+  mysh init             Create ~/.mysh.yaml from a commented template
 
 Options:
       --driver <type>     Database driver: mysql (default) or postgres
@@ -700,9 +794,10 @@ Options:
       --version           Show version
 
 Configuration:
-  Config file: ~/.mysh.yaml
+  Config file: ~/.mysh.yaml (create it with "mysh init")
 
 Examples:
+  mysh init
   mysh -h localhost -u root -p secret -D mydb
   mysh -h localhost -u root -p secret mydb
   mysh --host db.example.com --port 3307 --user admin
@@ -716,7 +811,7 @@ Examples:
   mysh -U --slow-threshold 5
   mysh -N -e "SELECT * FROM users"
   mysh -h 10.0.0.5 --ssh-host jump.example.com --ssh-user deploy
-  mysh -h db.internal --ssh-host bastion --ssh-key ~/.ssh/id_ed25519`)
+  mysh -h db.internal --ssh-host bastion --ssh-key ~/.ssh/id_ed25519`
 }
 
 // cleanup performs graceful shutdown of all resources.

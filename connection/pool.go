@@ -3,15 +3,182 @@ package connection
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net"
+	"os"
+	"strconv"
 	"strings"
 	"time"
 
-	_ "github.com/go-sql-driver/mysql"
-	_ "github.com/lib/pq"
+	"github.com/go-sql-driver/mysql"
+	"github.com/lib/pq"
 
 	"github.com/eyjian/mysh/config"
 )
+
+// maxConnectAttempts is how many times New tries the initial connection.
+const maxConnectAttempts = 3
+
+// retrySleep is the pause between connection attempts; overridable in tests.
+var retrySleep = time.Sleep
+
+// ConnectErrorKind classifies why a connection attempt failed.
+type ConnectErrorKind int
+
+const (
+	// ConnectErrorUnreachable means nothing accepted the connection:
+	// port refused, unknown host or network down.
+	ConnectErrorUnreachable ConnectErrorKind = iota
+	// ConnectErrorTimeout means the server did not answer within the connect timeout.
+	ConnectErrorTimeout
+	// ConnectErrorAuth means the server rejected the user name or password.
+	ConnectErrorAuth
+	// ConnectErrorUnknownDatabase means the server rejected the database name.
+	ConnectErrorUnknownDatabase
+	// ConnectErrorOther covers every other failure (too many connections, TLS errors, ...).
+	ConnectErrorOther
+)
+
+// ConnectError is returned when a connection cannot be established. It states
+// the cause in plain words while still wrapping the driver's error.
+type ConnectError struct {
+	Kind     ConnectErrorKind
+	Driver   string // display name: "MySQL" or "PostgreSQL"
+	Host     string // host that was attempted
+	Addr     string // host:port that was attempted
+	Attempts int    // number of attempts made
+	Err      error  // underlying driver error
+}
+
+func (e *ConnectError) Error() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "cannot connect to %s at %s", e.Driver, e.Addr)
+	if e.Attempts > 1 {
+		fmt.Fprintf(&b, " (tried %d times)", e.Attempts)
+	}
+	fmt.Fprintf(&b, ": %v.", e.Err)
+	switch e.Kind {
+	case ConnectErrorUnreachable:
+		if strings.Contains(e.Err.Error(), "connection refused") {
+			b.WriteString(" Nothing is listening at that address: check that the server is running and that the host and port are correct.")
+		} else {
+			fmt.Fprintf(&b, " The host %q could not be reached: check that the host name is correct and that the server is running.", e.Host)
+		}
+	case ConnectErrorTimeout:
+		b.WriteString(" The server did not respond in time: check the host and port, and that no firewall or VPN is blocking the connection.")
+	case ConnectErrorAuth:
+		b.WriteString(" Check the user name and password.")
+	case ConnectErrorUnknownDatabase:
+		b.WriteString(" Check the database name, or leave it empty to connect without selecting one.")
+	}
+	return b.String()
+}
+
+// Unwrap returns the underlying driver error.
+func (e *ConnectError) Unwrap() error {
+	return e.Err
+}
+
+// newConnectError wraps a failed connection attempt for cfg in a ConnectError.
+func newConnectError(cfg *config.ConnectionConfig, err error, attempts int) *ConnectError {
+	return &ConnectError{
+		Kind:     classifyConnectError(err),
+		Driver:   driverLabel(cfg.Driver),
+		Host:     cfg.Host,
+		Addr:     net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port)),
+		Attempts: attempts,
+		Err:      err,
+	}
+}
+
+// driverLabel returns the user-facing name of a driver.
+func driverLabel(driver string) string {
+	if driver == "postgres" || driver == "pg" {
+		return "PostgreSQL"
+	}
+	return "MySQL"
+}
+
+// classifyConnectError maps a failed connection attempt to a ConnectErrorKind.
+func classifyConnectError(err error) ConnectErrorKind {
+	if err == nil {
+		return ConnectErrorOther
+	}
+
+	var myErr *mysql.MySQLError
+	if errors.As(err, &myErr) {
+		switch myErr.Number {
+		case 1044, 1045, 1698: // access denied to database / user / unix socket plugin
+			return ConnectErrorAuth
+		case 1049: // unknown database
+			return ConnectErrorUnknownDatabase
+		case 2002, 2003, 2013: // cannot connect / lost connection during handshake
+			return ConnectErrorUnreachable
+		}
+		return ConnectErrorOther
+	}
+
+	var pgErr *pq.Error
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "28000", "28P01": // invalid authorization specification / password
+			return ConnectErrorAuth
+		case "3D000": // invalid catalog name
+			return ConnectErrorUnknownDatabase
+		}
+		return ConnectErrorOther
+	}
+
+	if isTimeout(err) {
+		return ConnectErrorTimeout
+	}
+	msg := err.Error()
+	for _, s := range []string{"connection refused", "no such host", "name resolution", "network is unreachable", "connection reset"} {
+		if strings.Contains(msg, s) {
+			return ConnectErrorUnreachable
+		}
+	}
+	return ConnectErrorOther
+}
+
+// isTimeout reports whether err is a deadline or network timeout.
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// isRetryableConnectError reports whether another attempt can plausibly succeed.
+// Timeouts and unknown failures may be transient; a refused port, an unknown
+// host or rejected credentials are deterministic and fail fast.
+func isRetryableConnectError(err error) bool {
+	switch classifyConnectError(err) {
+	case ConnectErrorTimeout, ConnectErrorOther:
+		return true
+	}
+	return false
+}
+
+// pingWithRetry verifies connectivity. It returns the last error (nil on
+// success) and the number of attempts made.
+func pingWithRetry(db *sql.DB, maxAttempts int) (lastErr error, attempts int) {
+	for attempts = 1; ; attempts++ {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := db.PingContext(ctx)
+		cancel()
+		if err == nil {
+			return nil, attempts
+		}
+		lastErr = err
+		if !isRetryableConnectError(err) || attempts >= maxAttempts {
+			return lastErr, attempts
+		}
+		retrySleep(time.Duration(attempts) * 500 * time.Millisecond)
+	}
+}
 
 // Pool manages database connections.
 type Pool struct {
@@ -38,12 +205,9 @@ func New(cfg *config.ConnectionConfig) (*Pool, error) {
 
 	dsn := adapter.DSN(
 		cfg.Host, cfg.Port, cfg.User, cfg.Password, cfg.Database, cfg.Charset, cfg.SSLMode)
-	// Password-free DSN for error messages / logs
-	safeDSN := adapter.DSN(
-		cfg.Host, cfg.Port, cfg.User, "", cfg.Database, cfg.Charset, cfg.SSLMode)
 	db, err := sql.Open(adapter.DriverName(), dsn)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open database: %w (dsn: %s)", err, safeDSN)
+		return nil, fmt.Errorf("failed to open database: %w", err)
 	}
 
 	// Configure connection pool
@@ -52,30 +216,19 @@ func New(cfg *config.ConnectionConfig) (*Pool, error) {
 	db.SetConnMaxLifetime(30 * time.Minute)
 	db.SetConnMaxIdleTime(5 * time.Minute)
 
-	// Verify connectivity with retries
-	maxRetries := 3
-	var lastErr error
-	for i := 0; i < maxRetries; i++ {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := db.PingContext(ctx)
-		cancel()
-		if err == nil {
-			return &Pool{
-				db:           db,
-				cfg:          cfg,
-				adapter:      adapter,
-				connTimeout:  30 * time.Second,
-				lastActivity: time.Now(),
-			}, nil
-		}
-		lastErr = err
-		if i < maxRetries-1 {
-			time.Sleep(time.Duration(i+1) * 500*time.Millisecond)
-		}
+	// Verify connectivity
+	lastErr, attempts := pingWithRetry(db, maxConnectAttempts)
+	if lastErr != nil {
+		db.Close()
+		return nil, newConnectError(cfg, lastErr, attempts)
 	}
-
-	db.Close()
-	return nil, fmt.Errorf("failed to connect after %d retries: %w (dsn: %s)", maxRetries, lastErr, safeDSN)
+	return &Pool{
+		db:           db,
+		cfg:          cfg,
+		adapter:      adapter,
+		connTimeout:  30 * time.Second,
+		lastActivity: time.Now(),
+	}, nil
 }
 
 // NewWithDB creates a Pool from an existing *sql.DB (for testing).
@@ -324,7 +477,7 @@ func (p *Pool) Reset(cfg *config.ConnectionConfig) error {
 	cancel()
 	if err != nil {
 		db.Close()
-		return fmt.Errorf("failed to ping after reset: %w", err)
+		return newConnectError(cfg, err, 1)
 	}
 
 	// Swap: only tear down the old pool once the new one is live.

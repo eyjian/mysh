@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -178,6 +179,10 @@ func TestExpandHome(t *testing.T) {
 // --- Load tests ---
 
 func TestLoad_NoConfigFile(t *testing.T) {
+	// Point HOME at an empty directory so a real config on the machine
+	// running the tests cannot interfere.
+	t.Setenv("HOME", t.TempDir())
+
 	// When no config file exists, defaults should be returned
 	cfg, err := Load()
 	if err != nil {
@@ -188,6 +193,101 @@ func TestLoad_NoConfigFile(t *testing.T) {
 	}
 	if cfg.Connection.Port != 3306 {
 		t.Errorf("port = %d, want %d", cfg.Connection.Port, 3306)
+	}
+	if cfg.HasConfigFile() {
+		t.Error("HasConfigFile() should be false when no config file exists")
+	}
+	if want := filepath.Join(os.Getenv("HOME"), ".mysh.yaml"); cfg.ConfigPath() != want {
+		t.Errorf("ConfigPath() = %q, want %q", cfg.ConfigPath(), want)
+	}
+}
+
+func TestLoad_WithDotConfigFile(t *testing.T) {
+	// ~/.mysh.yaml is the documented location and must be loaded.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	content := "connection:\n  host: \"db.example.com\"\n  user: \"dotuser\"\n"
+	if err := os.WriteFile(filepath.Join(home, ".mysh.yaml"), []byte(content), 0644); err != nil {
+		t.Fatalf("failed to write config file: %v", err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Connection.Host != "db.example.com" || cfg.Connection.User != "dotuser" {
+		t.Errorf("connection = %s@%s, want dotuser@db.example.com", cfg.Connection.User, cfg.Connection.Host)
+	}
+	if !cfg.HasConfigFile() {
+		t.Error("HasConfigFile() should be true")
+	}
+	if want := filepath.Join(home, ".mysh.yaml"); cfg.ConfigPath() != want {
+		t.Errorf("ConfigPath() = %q, want %q", cfg.ConfigPath(), want)
+	}
+}
+
+func TestLoad_DotConfigFilePreferredOverPlain(t *testing.T) {
+	// ~/mysh.yaml keeps working for existing users, but ~/.mysh.yaml wins.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	if err := os.WriteFile(filepath.Join(home, "mysh.yaml"), []byte("connection:\n  host: plain\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".mysh.yaml"), []byte("connection:\n  host: dotted\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Connection.Host != "dotted" {
+		t.Errorf("host = %q, want %q", cfg.Connection.Host, "dotted")
+	}
+}
+
+// --- InitFile tests ---
+
+func TestInitFile_WritesLoadableTemplate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, ".mysh.yaml")
+
+	if err := InitFile(path); err != nil {
+		t.Fatalf("InitFile() error = %v", err)
+	}
+
+	// The template is fully commented out, so loading it must keep defaults.
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() with template error = %v", err)
+	}
+	if cfg.Connection.Host != "127.0.0.1" || cfg.Connection.User != "root" {
+		t.Errorf("template changed defaults: %s@%s", cfg.Connection.User, cfg.Connection.Host)
+	}
+	if !cfg.HasConfigFile() {
+		t.Error("HasConfigFile() should be true after init")
+	}
+}
+
+func TestInitFile_RefusesOverwrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), ".mysh.yaml")
+	if err := os.WriteFile(path, []byte("connection:\n  host: mine\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := InitFile(path); err == nil {
+		t.Error("InitFile() should refuse to overwrite an existing file")
+	}
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), "host: mine") {
+		t.Errorf("existing config was modified: %q", data)
+	}
+}
+
+func TestInitFile_EmptyPath(t *testing.T) {
+	if err := InitFile(""); err == nil {
+		t.Error("InitFile(\"\") should return an error")
 	}
 }
 
